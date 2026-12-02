@@ -2454,13 +2454,7 @@ final class CaptureWorker {
     guard sent == request.count, let header = readExactly(lengthEnd + 1, fd: fd, deadline: deadline),
       header.starts(with: prefix.utf8), header.last == 10,
       let count = Int(String(decoding: header[lengthStart..<lengthEnd], as: UTF8.self)), (45...128 * 1024 * 1024).contains(count),
-      let png = readExactly(count, fd: fd, deadline: deadline),
-      png.starts(with: [137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82]),
-      png.suffix(12).elementsEqual([0,0,0,0,73,69,78,68,174,66,96,130]) else { return nil }
-    let width = png[16..<20].reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
-    let height = png[20..<24].reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
-    guard width > 0, height > 0, abs(CGFloat(width) - expected.width) <= 1,
-      abs(CGFloat(height) - expected.height) <= 1 else { return nil }
+      let png = readExactly(count, fd: fd, deadline: deadline), capturePNGMatches(png, expected: expected) else { return nil }
     valid = true
     return png
   }
@@ -2469,8 +2463,25 @@ final class CaptureWorker {
 let windowCaptureWorker = CaptureWorker(executable: URL(fileURLWithPath: CommandLine.arguments[0])
   .deletingLastPathComponent().appendingPathComponent("WindowCaptureHelper"))
 
+func capturePNGMatches(_ png: Data, expected: CGSize) -> Bool {
+  guard (45...128 * 1024 * 1024).contains(png.count),
+    png.starts(with: [137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82]),
+    png.suffix(12).elementsEqual([0,0,0,0,73,69,78,68,174,66,96,130]) else { return false }
+  let width = png[16..<20].reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+  let height = png[20..<24].reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+  return width > 0 && height > 0 && abs(CGFloat(width) - expected.width) <= 1 && abs(CGFloat(height) - expected.height) <= 1
+}
+
 func captureWindowScreenshot(_ entry: WindowEntry, verifying size: CGSize? = nil, backgroundOnly: Bool = false) -> ArtifactsPayload? {
-  guard let png = windowCaptureWorker.capture(entry, verifying: size, backgroundOnly: backgroundOnly) else { return nil }
+  if backgroundOnly {
+    // The one-shot helper checks the Screen Recording grant before initializing nonactivating AppKit.
+    var arguments = ["--pid", String(entry.pid), "--window-id", String(entry.windowID), "--background-only"]
+    if let size { arguments += ["--verify-size", String(Double(size.width)), String(Double(size.height))] }
+    guard let base64 = captureHelperOutput(arguments: arguments), let png = Data(base64Encoded: base64),
+      capturePNGMatches(png, expected: size ?? entry.bounds.size) else { return nil }
+    return ArtifactsPayload(screenshotMimeType: "image/png", screenshotBase64: base64)
+  }
+  guard let png = windowCaptureWorker.capture(entry, verifying: size, backgroundOnly: false) else { return nil }
   return ArtifactsPayload(screenshotMimeType: "image/png", screenshotBase64: png.base64EncodedString())
 }
 

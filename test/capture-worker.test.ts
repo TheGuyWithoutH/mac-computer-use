@@ -11,12 +11,17 @@ test("capture worker reuses one child, rejects mismatched replies, and discards 
 }, async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "mac-use-worker-"));
   try {
-    const worker = path.join(dir, "fake-worker");
+    const worker = path.join(dir, "WindowCaptureHelper");
     await writeFile(worker, "#!" + process.execPath + "\n" + String.raw`
 const fs = require("fs");
-const rl = require("readline").createInterface({input: process.stdin});
 const log = __filename + ".log";
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a10kAAAAASUVORK5CYII=", "base64");
+if (process.argv[2] !== "--session") {
+  fs.appendFileSync(__filename + ".oneshot", JSON.stringify(process.argv.slice(2)) + "\n");
+  fs.writeSync(1, png.toString("base64"));
+  process.exit(0);
+}
+const rl = require("readline").createInterface({input: process.stdin});
 rl.on("close", () => fs.appendFileSync(__filename + ".closed", process.pid + "\n"));
 rl.on("line", line => {
   const q = JSON.parse(line);
@@ -50,12 +55,21 @@ for id: UInt32 in [2, 3, 4, 5, 6, 7] {
   precondition(capture(1) != nil)
 }
 precondition(capture(1, 4) == nil && capture(1) != nil)
+let strictEntry = WindowEntry(pid: 120, windowID: 34, ownerName: "fixture", title: nil,
+  bounds: CGRect(x: 2, y: 3, width: 1, height: 1))
+precondition(captureWindowScreenshot(strictEntry, backgroundOnly: true) != nil)
+precondition(captureWindowScreenshot(strictEntry, verifying: CGSize(width: 4, height: 4), backgroundOnly: true) == nil)
 Darwin._exit(0)
 `;
     // Exit before the real helper initializes AppKit or opens a WindowServer connection.
-    const driver = spawnSync("xcrun", ["swift", "-", worker], { input: fixture + source, encoding: "utf8", timeout: 180_000 });
+    const driverPath = path.join(dir, "Driver.swift");
+    await writeFile(driverPath, fixture + source);
+    const driver = spawnSync("xcrun", ["swift", driverPath, worker], { encoding: "utf8", timeout: 180_000 });
     assert.ifError(driver.error);
     assert.equal(driver.status, 0, driver.stderr);
+    const oneShot = (await readFile(worker + ".oneshot", "utf8")).trim().split("\n").map(line => JSON.parse(line));
+    const strictArgs = ["--pid", "120", "--window-id", "34", "--background-only"];
+    assert.deepEqual(oneShot, [strictArgs, [...strictArgs, "--verify-size", "4.0", "4.0"]]);
     const seen = (await readFile(worker + ".log", "utf8")).trim().split("\n").map(line => JSON.parse(line));
     assert.equal(seen.length, 16);
     assert.equal(seen[0].child, seen[1].child);

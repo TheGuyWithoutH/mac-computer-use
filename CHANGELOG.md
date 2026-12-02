@@ -2,7 +2,7 @@
 
 ## 0.5.0 (2 December 2026)
 
-- Repeated reads reuse the capture helper, take a fresh screenshot and return while the cursor animates. Large tables prioritize visible rows. Pass `max_elements` for a smaller tree. [Tool reference](./docs/tools.md)
+- Default app reads reuse the capture helper, take a fresh screenshot and return while the cursor animates. Large tables prioritize visible rows. Pass `max_elements` for a smaller tree. [Tool reference](./docs/tools.md)
 - Compare Mac Use, mac-cua and Peekaboo on an ordinary window and a 10,000-row table. [Benchmark protocol](https://github.com/TheGuyWithoutH/mac-computer-use/blob/v0.5.0/benchmarks/macos/README.md) · [Results](https://github.com/TheGuyWithoutH/mac-computer-use/releases/download/v0.5.0/benchmark-results.md)
 
 ## 0.4.0 (2 December 2026)

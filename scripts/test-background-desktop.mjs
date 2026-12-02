@@ -22,7 +22,8 @@ export async function testBackgroundDesktop({ root, tmp, baseId, launch, until, 
     const response = await call(name, args);
     assert.ok(!response.isError && response.structuredContent.ok, name + ": " + JSON.stringify(response.structuredContent.error));
     assert.ok(response.content.some(item => item.type === "image" && item.mimeType === "image/png" &&
-      Buffer.from(item.data, "base64").subarray(1, 4).toString() === "PNG"), name + " missing window PNG");
+      Buffer.from(item.data, "base64").subarray(1, 4).toString() === "PNG"),
+      name + " missing window PNG: " + JSON.stringify(response.structuredContent.warnings));
     return response.structuredContent.snapshot;
   }
   async function refused(name, args) {
