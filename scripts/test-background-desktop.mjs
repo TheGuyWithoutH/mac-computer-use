@@ -49,27 +49,35 @@ export async function testBackgroundDesktop({ root, tmp, baseId, launch, until, 
     await until(target, s => !s.active && s.front === witnessID, "Target stayed frontmost");
     await until(witness, s => s.active && s.selectionStart === 1 && s.selectionLength === 0, "Witness editor not ready");
 
+    // Isolate native policy/grants from the separate synthetic keyboard producer.
+    await snapshot("set_value", { app: targetID, element_index: "primaryField", value: "write preflight" });
+    await until(target, s => s.primaryText === "write preflight" && s.front === witnessID, "Native background write preflight failed");
+    await snapshot("set_value", { app: targetID, element_index: "primaryField", value: "original" });
+    await until(target, s => s.primaryText === "original" && s.front === witnessID, "Native background write restore failed");
+    console.log("Native strict AX write and readback passed before launching the keyboard probe.");
+
     let typingTrial = 0;
-    async function whileTyping(work) {
+    async function whileTyping(label, work) {
       const before = await witness();
       const stop = path.join(tmp, "stop-typing-" + (++typingTrial));
       // Observe a rejection immediately; preserve the diagnostic until the keyboard probe is joined.
       const keyboard = run(probe, ["--keyboard", String(targetApp.pid), String(witnessApp.pid), stop])
-        .then(result => ({ sent: result.stdout.trim() }), error => ({ error }));
+        .then(result => ({ sent: result.stdout.trim(), evidence: result.stderr.trim() }), error => ({ error }));
       try {
         await until(witness, s => s.primaryText.length >= before.primaryText.length + 2, "Witness did not receive the first typing sentinels");
         await work();
       } finally {
         await writeFile(stop, "stop");
         const output = await keyboard;
-        if (output.error) throw output.error;
+        if (output.error) throw new Error(label + ": " + output.error.message, { cause: output.error });
+        console.log(label + ": keyboard posted " + output.sent.length + " test keys. " + output.evidence);
       }
       return (await keyboard).sent;
     }
 
     const initialTarget = await target(), initialWitness = await witness();
     const strictText = "background AX write";
-    const sent = await whileTyping(async () => {
+    const sent = await whileTyping("Strict MCP", async () => {
       const inventory = (await call("list_apps")).structuredContent;
       assert.ok(inventory.ok && inventory.data.apps.some(item => item.bundleId === targetID));
       const observed = await snapshot("get_app_state", { app: targetID });
@@ -104,7 +112,7 @@ export async function testBackgroundDesktop({ root, tmp, baseId, launch, until, 
     // same-login window buys without assuming the back window becomes the AX target.
     let activeTitle, writeOutcome, originalFrame, movedFrame, restoredFrame;
     const quietBefore = await witness();
-    const quietKeys = await whileTyping(async () => {
+    const quietKeys = await whileTyping("Second document behind", async () => {
       const created = await command(targetApp, target, "create-behind");
       assert.equal(created.secondaryFrame.length, 4);
       originalFrame = created.secondaryFrame;
@@ -144,7 +152,7 @@ export async function testBackgroundDesktop({ root, tmp, baseId, launch, until, 
     await command(witnessApp, witness, "front-primary");
     await until(witness, s => s.active && s.selectionStart >= 0, "Witness did not resume editing");
     const beforeFront = await witness(), secondText = (await target()).secondaryText;
-    await whileTyping(async () => {
+    await whileTyping("Second document in front", async () => {
       await command(targetApp, target, "front-secondary");
       await until(target, s => s.active && s.keyWindow === "Agent document" && s.secondaryText !== secondText,
         "Negative control failed to observe typing redirected into the second document");

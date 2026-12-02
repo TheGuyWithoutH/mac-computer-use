@@ -7,6 +7,18 @@ func fail(_ reason: String) -> Never {
   exit(1)
 }
 let arguments = CommandLine.arguments
+// The one-shot controllers run outside the target app. Register their AppKit
+// connection to WindowServer without bringing them forward or creating a window.
+if ["--keyboard", "--move"].contains(arguments.dropFirst().first ?? "") {
+  _ = NSApplication.shared.setActivationPolicy(.prohibited)
+  RunLoop.current.add(Port(), forMode: .default)
+  RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05))
+}
+func frontWindowOwner() -> pid_t? {
+  let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+  return windows.first { ($0[kCGWindowLayer as String] as? Int) == 0 &&
+    ($0[kCGWindowAlpha as String] as? Double ?? 0) > 0 }?[kCGWindowOwnerPID as String] as? pid_t
+}
 if arguments.count == 5, arguments[1] == "--keyboard" {
   let allowed = Set(arguments[2...3].compactMap { Int32($0) })
   let environment = ProcessInfo.processInfo.environment
@@ -23,17 +35,31 @@ if arguments.count == 5, arguments[1] == "--keyboard" {
     var focused: CFTypeRef?
     var front: pid_t = 0
     guard sent.count < 1000 else { fail("Keyboard probe timed out") }
-    guard AXUIElementCopyAttributeValue(system, kAXFocusedApplicationAttribute as CFString, &focused) == .success,
-      let focused, CFGetTypeID(focused) == AXUIElementGetTypeID(),
-      AXUIElementGetPid(unsafeBitCast(focused, to: AXUIElement.self), &front) == .success else {
-      // A document activation can briefly have no AX focus. Never type into that gap.
+    let copy = AXUIElementCopyAttributeValue(system, kAXFocusedApplicationAttribute as CFString, &focused)
+    let focusType = focused.map { CFGetTypeID($0) }
+    let pidError = focused.flatMap { element in
+      CFGetTypeID(element) == AXUIElementGetTypeID() ? AXUIElementGetPid(unsafeBitCast(element, to: AXUIElement.self), &front) : nil
+    }
+    let workspace = NSWorkspace.shared.frontmostApplication
+    let windowOwner = frontWindowOwner()
+    let axPID = copy == .success && pidError == .success ? front : nil
+    let observed = [axPID, workspace?.processIdentifier, windowOwner].compactMap { $0 }
+    let diagnostic = "AX trusted=\(AXIsProcessTrusted()) postAccess=\(CGPreflightPostEventAccess()) copy=\(copy.rawValue) type=\(String(describing: focusType)) pidError=\(String(describing: pidError?.rawValue)) axPID=\(String(describing: axPID)) workspace=\(workspace?.bundleIdentifier ?? "nil")/\(workspace?.processIdentifier ?? 0) windowPID=\(windowOwner ?? 0) allowed=\(allowed.sorted())"
+    // If AX is unavailable to this standalone witness, the active app and
+    // front normal window must independently agree. Wait across an activation
+    // transition; never substitute an arbitrary window's process for keyboard focus.
+    let verified = workspace.map { app in
+      allowed.contains(app.processIdentifier) && (axPID ?? windowOwner) == app.processIdentifier &&
+        observed.allSatisfy { allowed.contains($0) }
+    } ?? false
+    guard verified else {
       missingFocusTicks += 1
-      guard missingFocusTicks <= 50 else { fail("No desktop focus for the keyboard probe") }
-      usleep(10_000)
+      guard missingFocusTicks <= 50 else { fail("Could not verify disposable keyboard foreground after \(sent.count) keys: " + diagnostic) }
+      RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.02))
       continue
     }
+    if sent.isEmpty { FileHandle.standardError.write(Data(("Keyboard probe: " + diagnostic + "\n").utf8)) }
     missingFocusTicks = 0
-    guard allowed.contains(front) else { fail("Keyboard probe lost its disposable fixture foreground") }
     let letter = alphabet[sent.count % alphabet.count]
     // One key per tick on the normal system input path, as if a user kept typing.
     for isDown in [true, false] {
@@ -44,7 +70,7 @@ if arguments.count == 5, arguments[1] == "--keyboard" {
       event.post(tap: .cghidEventTap)
     }
     sent += String(UnicodeScalar(letter)!)
-    usleep(100_000)
+    RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.1))
   }
   print(sent)
   exit(0)
@@ -54,8 +80,10 @@ if arguments.count == 6, arguments[1] == "--move" {
   guard let pid = Int32(arguments[2]), let x = Double(arguments[4]), let y = Double(arguments[5]) else { fail("Invalid window coordinates") }
   let app = AXUIElementCreateApplication(pid)
   var raw: CFTypeRef?
-  guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &raw) == .success,
-    let windows = raw as? [AXUIElement] else { fail("Cannot enumerate fixture windows") }
+  let lookup = AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &raw)
+  guard lookup == .success, let windows = raw as? [AXUIElement] else {
+    fail("Cannot enumerate fixture windows: AX=\(lookup.rawValue) trusted=\(AXIsProcessTrusted()) target=\(pid) front=\(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "nil")")
+  }
   let matches = windows.filter { window in
     var title: CFTypeRef?
     return AXUIElementCopyAttributeValue(window, kAXTitleAttribute as CFString, &title) == .success && title as? String == arguments[3]
