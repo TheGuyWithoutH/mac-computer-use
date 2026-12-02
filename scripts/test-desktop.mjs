@@ -65,6 +65,12 @@ async function testDisplay(screen, helperPID) {
   await until(target, s => s.front === witness, "Foreground witness failed to become active");
   const inventory = await backend.listApps({});
   assert.ok(inventory.ok && inventory.data.apps.some(item => item.bundleId === app));
+  if (screen === 0) {
+    // No target-specific request has run in this helper yet. Ask WindowServer
+    // directly so a fixture status sample from before listApps cannot pass.
+    const { stdout } = await run(path.join(tmp, "fixture"), ["--visible-windows", helperPID]);
+    assert.equal(stdout.trim(), "0", "list_apps displayed a helper window before any app was targeted");
+  }
   assert.equal((await target()).front, witness, "list_apps changed focus");
   const result = await act("getAppState", {});
   assert.equal(Buffer.from(result.artifacts.screenshotBase64, "base64").subarray(1, 4).toString(), "PNG");
@@ -103,19 +109,35 @@ async function testDisplay(screen, helperPID) {
   await act("setValue", { element_index: field.index, value: "alpha" });
   await until(target, s => s.text === "alpha" && s.front === witness, "Background field assignment failed");
   const pos = await target();
+  const clickAt = { x: pos.probeX, y: pos.probeY };
+  await act("click", { ...clickAt, click_count: 2 });
+  await until(target, s => s.leftClicks === 2 && s.lastClickCount === 2 && s.front === witness, "Double click missed the target");
+  await act("click", { ...clickAt, mouse_button: "right" });
+  await until(target, s => s.rightClicks === 1 && s.front === witness, "Right click missed the target");
   await act("click", { x: pos.fieldX, y: pos.fieldY });
   await act("pressKey", { key: "cmd+a" });
   await act("typeText", { text: "Mac-Üse" });
   await until(target, s => s.text === "Mac-Üse" && s.front === witness, "Typing, key or focus restore failed");
   assert.equal((await status(witness)).text, "", "Keyboard input reached the foreground witness");
-  const before = await target();
-  await act("scroll", { direction: "down", element_index: scroll.index, pages: 1 });
-  await until(target, s => s.scroll !== before.scroll && s.front === witness, "Scroll or focus restore failed");
-  await act("drag", { from_x: pos.probeX, from_y: pos.probeY, to_x: pos.probeX + 28, to_y: pos.probeY + 10 });
-  await until(target, s => s.drags > 0 && s.front === witness, "Drag or focus restore failed");
+  const pointerFailures = [];
+  for (const verify of [
+    async function drag() {
+      await act("drag", { from_x: pos.probeX, from_y: pos.probeY, to_x: pos.probeX + 28, to_y: pos.probeY + 10 });
+      await until(target, s => s.drags > 0 && s.front === witness, "Drag or focus restore failed");
+    },
+    async function scroll() {
+      const before = await target();
+      await act("scroll", { direction: "down", element_index: scroll.index, pages: 1 });
+      await until(target, s => s.scroll !== before.scroll && s.front === witness, "Scroll or focus restore failed");
+    },
+  ]) {
+    try { await verify(); }
+    catch (error) { pointerFailures.push(String(error)); }
+  }
   const travel = (await target()).pointerTravel;
   assert.ok(travel <= 1, "System pointer moved " + travel + " points during desktop actions");
   console.log("Maximum sampled system pointer travel: " + travel + " points.");
+  assert.deepEqual(pointerFailures, []);
   console.log("Passed all ten native tools on display " + (screen + 1) + ", including overlay placement, screenshot dimensions and target pixel, background presses, typing, scrolling, dragging and restored focus.");
   for (const child of processes.splice(0)) child.kill();
 }

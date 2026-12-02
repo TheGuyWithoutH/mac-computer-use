@@ -4,7 +4,7 @@ The native helper can read and act on many Accessibility (AX) elements while you
 
 | Tool | What the native helper does |
 | --- | --- |
-| `list_apps` | Reads running apps and recent-use metadata without activating them. |
+| `list_apps` | Reads running apps and recent-use metadata. Listing apps leaves focus and the cursor overlay alone. |
 | `get_app_state` | Reads the target window and its AX tree without activation in the normal case. Stage Manager may briefly bring a thumbnail onto the current stage to capture it, then restore the previous app. Action results include this same snapshot step. |
 | `click` with an element | For a single left click, tries the selected element’s advertised `AXPress` or `AXPick` in the background. If the element lacks a primary action or explicitly rejects it as unsupported, the helper focuses the app and clicks the element’s bounds. A disabled, missing, or ambiguous element returns an error. |
 | `set_value` | Writes the element’s AX value in the background, then retries with focus if the write fails. This replaces the whole value. |

@@ -6,6 +6,13 @@ if CommandLine.arguments.contains("--screens") {
   print(NSScreen.screens.count)
   exit(0)
 }
+if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--visible-windows",
+  let pid = Int(CommandLine.arguments[2]) {
+  guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+    as? [[String: Any]] else { exit(1) }
+  print(windows.filter { $0[kCGWindowOwnerPID as String] as? Int == pid }.count)
+  exit(0)
+}
 if CommandLine.arguments.count == 6, CommandLine.arguments[1] == "--pixel" {
   guard let data = try? Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[2])),
     let image = NSBitmapImageRep(data: data),
@@ -24,7 +31,14 @@ if CommandLine.arguments.count == 6, CommandLine.arguments[1] == "--pixel" {
 // independently of the helper's action response.
 final class ProbeView: NSView {
   var drags = 0
-  override func mouseDown(with event: NSEvent) {}
+  var leftClicks = 0
+  var rightClicks = 0
+  var lastClickCount = 0
+  override func mouseDown(with event: NSEvent) {
+    leftClicks += 1
+    lastClickCount = event.clickCount
+  }
+  override func rightMouseDown(with event: NSEvent) { rightClicks += 1 }
   override func mouseDragged(with event: NSEvent) { drags += 1 }
   override func draw(_ rect: NSRect) {
     probeColor.setFill()
@@ -46,6 +60,7 @@ final class TestApp: NSObject, NSApplicationDelegate {
   var previous = Data()
   var initialPointer: CGPoint?
   var maxPointerTravel: CGFloat = 0
+  var pointerEvents: [String: String] = [:]
 
   func applicationDidFinishLaunching(_ notice: Notification) {
     let menu = NSMenu()
@@ -54,6 +69,10 @@ final class TestApp: NSObject, NSApplicationDelegate {
     rootItem.submenu = edit
     edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
     NSApp.mainMenu = menu
+    NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseDragged, .scrollWheel, .rightMouseDown]) { event in
+      self.pointerEvents[String(event.type.rawValue)] = "\(event.windowNumber) @ \(event.locationInWindow), dy \(event.scrollingDeltaY)"
+      return event
+    }
     window.title = "Mac Use acceptance"
     let screen = NSScreen.screens[Int(CommandLine.arguments[2])!]
     let x = CommandLine.arguments.contains("--foreground-witness") ? 630 : 80
@@ -91,12 +110,14 @@ final class TestApp: NSObject, NSApplicationDelegate {
       } else { initialPointer = point }
     }
     let witness: [String: Any] = [
-      "pointerTravel": maxPointerTravel,
+      "pointerTravel": maxPointerTravel, "leftClicks": probe.leftClicks,
+      "rightClicks": probe.rightClicks, "lastClickCount": probe.lastClickCount,
       "overlay": overlay?[kCGWindowBounds as String] as? [String: Any] ?? [:],
       "windowX": frame.minX, "windowY": quartzY, "width": frame.width, "height": frame.height,
       "front": NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "",
       "presses": presses, "text": field.stringValue, "drags": probe.drags,
       "selection": field.currentEditor()?.selectedRange.length ?? -1,
+      "windowNumber": window.windowNumber, "pointerEvents": pointerEvents,
       "scroll": scroll.contentView.bounds.origin.y, "probeX": probePoint.x, "probeY": window.frame.height - probePoint.y,
       "fieldX": fieldPoint.x, "fieldY": window.frame.height - fieldPoint.y,
     ]

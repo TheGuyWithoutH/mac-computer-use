@@ -109,7 +109,7 @@ In addition, the native backend exposes `check_permissions` to diagnose setup in
 
 ### `list_apps`
 
-Returns a user-facing inventory of running apps plus recent non-running apps when metadata is available.
+Lists running apps and recent apps when metadata is available. The cursor overlay first appears when you inspect or act on a specific app.
 
 Structured result includes:
 

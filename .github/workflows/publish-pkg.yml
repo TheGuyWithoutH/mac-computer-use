@@ -52,25 +52,7 @@ jobs:
       - name: Test
         run: npm test
 
-      - name: Check desktop permissions on the runner
-        id: desktop
-        run: |
-          node --input-type=module <<'JS'
-          import { appendFileSync } from "node:fs";
-          import { NativeHelperBackend } from "./dist/native-helper-backend.js";
-          const helper = new NativeHelperBackend();
-          try {
-            const result = await helper.checkPermissions();
-            if (!result.ok) throw new Error(result.error.message);
-            console.log(result.meta.rawText);
-            const available = result.data.accessibility && result.data.screenRecording;
-            appendFileSync(process.env.GITHUB_OUTPUT, "available=" + available + "\n");
-            if (!available) console.log("Live desktop acceptance needs a separate Mac with both permissions.");
-          } finally { helper.close(); }
-          JS
-
       - name: Exercise all native tools on the disposable desktop
-        if: steps.desktop.outputs.available == 'true'
         run: node scripts/test-desktop.mjs
 
       - name: Verify packed installation

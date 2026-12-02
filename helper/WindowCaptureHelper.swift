@@ -1,6 +1,7 @@
 import Foundation
 import ScreenCaptureKit
 import AppKit
+import VideoToolbox
 
 if Array(CommandLine.arguments.dropFirst()) == ["--check-permission"] {
   print(CGPreflightScreenCaptureAccess() ? "granted" : "missing")
@@ -13,12 +14,14 @@ struct CaptureRequest {
   let pid: pid_t
   let windowID: CGWindowID?
   let title: String?
+  let verifiedSize: CGSize?
 }
 
 func parseArguments() -> CaptureRequest? {
   var pid: pid_t?
   var windowID: CGWindowID?
   var title: String?
+  var verifiedSize: CGSize?
 
   var index = 1
   while index < CommandLine.arguments.count {
@@ -42,6 +45,12 @@ func parseArguments() -> CaptureRequest? {
         return nil
       }
       title = CommandLine.arguments[index]
+    case "--verify-size":
+      guard index + 2 < CommandLine.arguments.count,
+        let width = Double(CommandLine.arguments[index + 1]), let height = Double(CommandLine.arguments[index + 2]),
+        width.isFinite, height.isFinite, width > 0, height > 0 else { return nil }
+      verifiedSize = CGSize(width: width, height: height)
+      index += 2
     default:
       return nil
     }
@@ -52,7 +61,7 @@ func parseArguments() -> CaptureRequest? {
     return nil
   }
 
-  return CaptureRequest(pid: pid, windowID: windowID, title: title)
+  return CaptureRequest(pid: pid, windowID: windowID, title: title, verifiedSize: verifiedSize)
 }
 
 func pngData(from image: CGImage) -> Data? {
@@ -85,7 +94,32 @@ func chooseWindow(in content: SCShareableContent, request: CaptureRequest) -> SC
   }
 }
 
-func captureWindow(_ window: SCWindow, timeoutSeconds: TimeInterval = 2) -> CGImage? {
+func matchesSize(_ size: CGSize, _ expected: CGSize) -> Bool {
+  abs(size.width - expected.width) <= 1 && abs(size.height - expected.height) <= 1
+}
+
+func frameMatchesFullWindow(_ metadata: [SCStreamFrameInfo: Any], bufferSize: CGSize, expected: CGSize) -> Bool {
+  // A buffer with the requested dimensions can still contain a padded thumbnail.
+  guard let status = metadata[.status] as? Int, status == SCFrameStatus.complete.rawValue,
+    let scale = metadata[.contentScale] as? Double, scale > 0, scale <= 1.001,
+    let rectInfo = metadata[.contentRect] as? [String: Any],
+    let rect = CGRect(dictionaryRepresentation: rectInfo as CFDictionary) else { return false }
+  return abs(rect.minX) <= 1 && abs(rect.minY) <= 1 &&
+    matchesSize(rect.size, expected) && matchesSize(bufferSize, expected)
+}
+
+func fullSizeImage(_ sample: CMSampleBuffer, expected: CGSize) -> CGImage? {
+  guard let metadata = (CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
+    as? [[SCStreamFrameInfo: Any]])?.first, let buffer = sample.imageBuffer,
+    frameMatchesFullWindow(metadata,
+      bufferSize: CGSize(width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer)), expected: expected)
+  else { return nil }
+  var image: CGImage?
+  guard VTCreateCGImageFromCVPixelBuffer(buffer, options: nil, imageOut: &image) == noErr else { return nil }
+  return image
+}
+
+func captureWindow(_ window: SCWindow, verifying expectedSize: CGSize?, timeoutSeconds: TimeInterval = 2) -> CGImage? {
   let semaphore = DispatchSemaphore(value: 0)
   let filter = SCContentFilter(desktopIndependentWindow: window)
   let config = SCStreamConfiguration()
@@ -93,15 +127,25 @@ func captureWindow(_ window: SCWindow, timeoutSeconds: TimeInterval = 2) -> CGIm
   // even on Retina, so the window origin is the only offset needed for events.
   config.ignoreShadowsSingleWindow = true
   config.ignoreGlobalClipSingleWindow = true
-  config.scalesToFit = true
-  config.width = max(Int(window.frame.width.rounded(.up)), 1)
-  config.height = max(Int(window.frame.height.rounded(.up)), 1)
+  if let expectedSize, !matchesSize(filter.contentRect.size, expectedSize) { return nil }
+  let size = expectedSize ?? window.frame.size
+  config.scalesToFit = expectedSize == nil
+  config.width = max(Int(size.width.rounded(.up)), 1)
+  config.height = max(Int(size.height.rounded(.up)), 1)
   config.showsCursor = false
 
   var image: CGImage?
-  SCScreenshotManager.captureImage(contentFilter: filter, configuration: config) { capturedImage, _ in
-    image = capturedImage
-    semaphore.signal()
+  if let expectedSize {
+    config.captureResolution = .nominal
+    SCScreenshotManager.captureSampleBuffer(contentFilter: filter, configuration: config) { sample, _ in
+      image = sample.flatMap { fullSizeImage($0, expected: expectedSize) }
+      semaphore.signal()
+    }
+  } else {
+    SCScreenshotManager.captureImage(contentFilter: filter, configuration: config) { capturedImage, _ in
+      image = capturedImage
+      semaphore.signal()
+    }
   }
 
   guard semaphore.wait(timeout: .now() + timeoutSeconds) == .success else {
@@ -116,7 +160,7 @@ func fail(_ message: String) -> Never {
 }
 
 guard let request = parseArguments() else {
-  fail("usage: WindowCaptureHelper --pid <pid> [--window-id <id>] [--title <title>]")
+  fail("usage: WindowCaptureHelper --pid <pid> [--window-id <id>] [--title <title>] [--verify-size <width> <height>]")
 }
 
 let contentSemaphore = DispatchSemaphore(value: 0)
@@ -133,7 +177,7 @@ else {
   fail("screen capture window lookup failed")
 }
 
-guard let capturedImage = captureWindow(window),
+guard let capturedImage = captureWindow(window, verifying: request.verifiedSize),
   let data = pngData(from: capturedImage)
 else {
   fail("screen capture image capture failed")

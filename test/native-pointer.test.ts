@@ -29,13 +29,17 @@ for (button, types) in [(CGMouseButton.left, [NSEvent.EventType.leftMouseDown, .
   }
 }
 for (direction, x, y) in [("down", 0, -480), ("up", 0, 480), ("right", -480, 0), ("left", 480, 0)] {
-  let event = windowScrollEvent(direction: direction, pages: 1, at: point, in: window)!
+  let event = windowScrollEvent(direction: direction, pages: 1, viewport: 480, at: point, in: window)!
   let decoded = NSEvent(cgEvent: event)!
   precondition(decoded.type == .scrollWheel && decoded.hasPreciseScrollingDeltas && decoded.windowNumber == Int(window.windowID))
   precondition(event.location == point && decoded.scrollingDeltaX == CGFloat(x) && decoded.scrollingDeltaY == CGFloat(y))
 }
 precondition(windowPointerEvent(.leftMouseDown, at: .zero, in: window, button: .left, number: 1) == nil)
-precondition(windowScrollEvent(direction: "unknown", pages: 1, at: point, in: window) == nil)
+precondition(windowScrollEvent(direction: "unknown", pages: 1, viewport: 480, at: point, in: window) == nil)
+precondition(nextScrollValue(current: 0, range: 0...1, viewport: 150, document: 900, direction: .down, pages: 1) == 0.2)
+precondition(nextScrollValue(current: 100, range: 10...110, viewport: 200, document: 600, direction: .right, pages: 2) == 110)
+precondition(nextScrollValue(current: 20, range: 10...110, viewport: 200, document: 600, direction: .left, pages: 3) == 10)
+precondition(nextScrollValue(current: 0, range: 0...1, viewport: 150, document: 150, direction: .up, pages: 1) == nil)
 print("addressed pointer events passed")
 `;
   const result = spawnSync("xcrun", ["swift", "-"], { input: helper + "\n" + fixture, encoding: "utf8", timeout: 180_000 });

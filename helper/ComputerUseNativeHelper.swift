@@ -408,12 +408,12 @@ struct Response: Encodable {
 
 struct ResultPayload: Encodable {
   let ok: Bool
-  let toolName: String
+  var toolName: String
   let app: AppPayload?
   let snapshot: SnapshotPayload?
   let artifacts: ArtifactsPayload?
-  let data: [String: JSONValue]?
-  let warnings: [String]
+  var data: [String: JSONValue]?
+  var warnings: [String]
   let meta: MetaPayload
   let error: ErrorPayload?
 }
@@ -937,10 +937,6 @@ func isLikelyUserFacingApp(_ app: NSRunningApplication, visiblePIDs: Set<pid_t>,
 }
 
 func listAppsResult() -> ResultPayload {
-  if let target = frontmostActivityTarget() {
-    revealObservationPoint(entry: target.entry, point: target.point)
-  }
-
   let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
   let visiblePIDs = Set(windowEntries().map(\.pid))
   let metadataByBundleId = appMetadataIndex()
@@ -1096,7 +1092,7 @@ func listAppsResult() -> ResultPayload {
     return "\(name) — \(bundleText) [\(flags.joined(separator: ", "))]"
   }.joined(separator: "\n")
 
-  let result = ResultPayload(
+  return ResultPayload(
     ok: true,
     toolName: "list_apps",
     app: nil,
@@ -1107,8 +1103,6 @@ func listAppsResult() -> ResultPayload {
     meta: MetaPayload(observedShape: "text", rawText: rawText),
     error: nil
   )
-  OverlayCursorController.shared.extendVisibility()
-  return result
 }
 
 func resolveApp(_ ref: String) -> NSRunningApplication? {
@@ -1167,17 +1161,6 @@ func resolvedWindowInfo(appRef: String) -> WindowEntry? {
 
 func windowCenter(_ entry: WindowEntry) -> CGPoint {
   CGPoint(x: entry.bounds.midX, y: entry.bounds.midY)
-}
-
-func frontmostActivityTarget() -> (entry: WindowEntry?, point: CGPoint)? {
-  if let frontmost = NSWorkspace.shared.frontmostApplication,
-    let entry = windowInfo(for: frontmost.processIdentifier)
-  {
-    return (entry, windowCenter(entry))
-  }
-
-  let mouse = flippedScreenPoint(NSEvent.mouseLocation)
-  return (nil, mouse)
 }
 
 func revealObservationPoint(entry: WindowEntry?, point: CGPoint, wiggle: Bool = true) {
@@ -1296,11 +1279,11 @@ func addStageManagerThumbnailToCurrentStack(entry: WindowEntry, display: CGRect,
   let addError = AXUIElementPerformAction(button, "AXAddToStage" as CFString)
   usleep(appActivationDelayMicros)
 
-  var refreshedEntry = refreshWindowEntries().first { $0.windowID == entry.windowID }
+  var refreshedEntry = refreshWindowEntries().first { $0.windowID == entry.windowID && $0.pid == entry.pid }
   if addError == .success, let currentEntry = refreshedEntry, stageManagerDisplay(for: currentEntry.bounds, displays: displays) == display {
     _ = AXUIElementPerformAction(button, kAXPressAction as CFString)
     usleep(appActivationDelayMicros)
-    refreshedEntry = refreshWindowEntries().first { $0.windowID == entry.windowID }
+    refreshedEntry = refreshWindowEntries().first { $0.windowID == entry.windowID && $0.pid == entry.pid }
   }
 
   if let previousFrontmost, let current = frontmostPID(), current != previousFrontmost.processIdentifier,
@@ -1311,19 +1294,50 @@ func addStageManagerThumbnailToCurrentStack(entry: WindowEntry, display: CGRect,
   return refreshedEntry
 }
 
-func prepareAppForStateCapture(app: NSRunningApplication?, entry: WindowEntry) -> WindowEntry {
-  guard let app, app.processIdentifier == entry.pid else {
-    return entry
-  }
+struct WindowCapture {
+  let entry: WindowEntry
+  let image: ArtifactsPayload?
+  let warning: String?
+}
 
+func captureStageThumbnail(_ entry: WindowEntry, displays: [CGRect],
+                          readFullSize: () -> ArtifactsPayload?, materialize: () -> WindowEntry?,
+                          capture: (WindowEntry) -> ArtifactsPayload?) -> WindowCapture {
+  if let image = readFullSize() {
+    return WindowCapture(entry: entry, image: image, warning: nil)
+  }
+  let refreshed = materialize() ?? entry
+  if stageManagerDisplay(for: refreshed.bounds, displays: displays) != nil ||
+    (refreshed.bounds.width <= entry.bounds.width + 1 && refreshed.bounds.height <= entry.bounds.height + 1) {
+    return WindowCapture(entry: refreshed, image: nil,
+      warning: "Only thumbnail-sized window bounds were available. Bring the window onto the current stage and refresh before using screenshot coordinates.")
+  }
+  return WindowCapture(entry: refreshed, image: capture(refreshed), warning: nil)
+}
+
+func readWindowCapture(app: NSRunningApplication?, entry: WindowEntry) -> WindowCapture {
   let displays = quartzDisplayFrames()
-  if let display = stageManagerDisplay(for: entry.bounds, displays: displays),
-    let stackedEntry = addStageManagerThumbnailToCurrentStack(entry: entry, display: display, displays: displays)
-  {
-    return stackedEntry
+  guard let display = stageManagerDisplay(for: entry.bounds, displays: displays) else {
+    return WindowCapture(entry: entry, image: captureWindowScreenshot(entry), warning: nil)
   }
-
-  return entry
+  return captureStageThumbnail(entry, displays: displays, readFullSize: {
+    guard let app, app.processIdentifier == entry.pid else { return nil }
+    let window = axRootElement(for: app)
+    if let title = entry.title, !title.isEmpty, let axTitle = axString(window, kAXTitleAttribute as String),
+      !axTitle.isEmpty, axTitle != title { return nil }
+    guard axString(window, kAXRoleAttribute as String) == kAXWindowRole as String,
+      let bounds = axBounds(window) else { return nil }
+    // An ordinary small foreground window can also happen to sit at the screen edge.
+    let isSmallForegroundWindow = frontmostPID() == entry.pid &&
+      abs(bounds.x - entry.bounds.minX) <= 1 && abs(bounds.y - entry.bounds.minY) <= 1 &&
+      abs(bounds.width - entry.bounds.width) <= 1 && abs(bounds.height - entry.bounds.height) <= 1
+    guard isSmallForegroundWindow ||
+      (bounds.width > entry.bounds.width + 1 && bounds.height > entry.bounds.height + 1) else { return nil }
+    return captureWindowScreenshot(entry, verifying: CGSize(width: bounds.width, height: bounds.height))
+  }, materialize: {
+    guard app?.processIdentifier == entry.pid else { return nil }
+    return addStageManagerThumbnailToCurrentStack(entry: entry, display: display, displays: displays)
+  }, capture: { captureWindowScreenshot($0) })
 }
 
 func screenPoint(forScreenshotPoint point: CGPoint, windowBounds: CGRect) -> CGPoint {
@@ -1792,18 +1806,13 @@ func isScrollableRole(_ role: String?) -> Bool {
   }
 }
 
-func scrollInteractionPoint(for element: AXUIElement) -> CGPoint? {
+func scrollArea(for element: AXUIElement) -> AXUIElement? {
   var current: AXUIElement? = element
   var depth = 0
 
   while let candidate = current, depth < 12 {
     let role = axString(candidate, kAXRoleAttribute as String)
-    if isScrollableRole(role),
-      let bounds = axBoundsForInteraction(candidate),
-      let point = centerPoint(for: bounds)
-    {
-      return point
-    }
+    if isScrollableRole(role) { return candidate }
 
     current = axParent(candidate)
     depth += 1
@@ -1914,12 +1923,12 @@ func getAppStateResult(
   }
 
   let app = resolvedApp ?? runningApp(for: entry.pid)
-  let captureEntry = prepareAppForStateCapture(app: app, entry: entry)
-  revealObservationPoint(appRef: appRef, entry: captureEntry)
+  let capture = readWindowCapture(app: app, entry: entry)
+  revealObservationPoint(appRef: appRef, entry: capture.entry)
   let title = entry.title
   let bundleId = app?.bundleIdentifier ?? appRef
   let appName = app?.localizedName ?? entry.ownerName
-  let screenshot = captureWindowScreenshot(captureEntry)
+  let screenshot = capture.image
   let axSnapshot = app.map(buildAXSnapshot)
   let bodyText = axSnapshot?.treeText ?? ""
   let treeText = bodyText.isEmpty
@@ -1937,7 +1946,7 @@ func getAppStateResult(
     warnings: [
       axSnapshot == nil ? "Accessibility tree extraction is unavailable for this app instance." : nil,
       axSnapshot?.warnings.first,
-      screenshot == nil ? "Window capture was unavailable. Check Screen Recording with check_permissions and make sure the target window is visible." : nil
+      capture.warning ?? (screenshot == nil ? "Window capture was unavailable. Check Screen Recording with check_permissions and make sure the target window is visible." : nil)
     ].compactMap { $0 },
     meta: MetaPayload(observedShape: "state+image", rawText: rawText),
     error: nil
@@ -1977,12 +1986,16 @@ func captureHelperOutput(arguments: [String]) -> String? {
   return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
 }
 
-func captureWindowScreenshot(_ entry: WindowEntry) -> ArtifactsPayload? {
-  guard let base64 = captureHelperOutput(arguments: [
+func captureWindowScreenshot(_ entry: WindowEntry, verifying size: CGSize? = nil) -> ArtifactsPayload? {
+  var arguments = [
     "--pid", String(entry.pid),
     "--window-id", String(entry.windowID),
     "--title", entry.title ?? "",
-  ]), !base64.isEmpty else { return nil }
+  ]
+  if let size {
+    arguments += ["--verify-size", String(Double(size.width)), String(Double(size.height))]
+  }
+  guard let base64 = captureHelperOutput(arguments: arguments), !base64.isEmpty else { return nil }
   return ArtifactsPayload(screenshotMimeType: "image/png", screenshotBase64: base64)
 }
 
@@ -2542,9 +2555,53 @@ func performSecondaryActionResult(params: [String: JSONValue]) -> ResultPayload 
   return getAppStateResult(appRef: appRef)
 }
 
-func windowScrollEvent(direction: String, pages: Int, at point: CGPoint, in window: WindowEntry) -> CGEvent? {
-  guard pages > 0 && pages <= Int(Int32.max) / 480 else { return nil }
-  let delta = Int32(pages * 480)
+enum ScrollDirection: String {
+  case up, down, left, right
+
+  var vertical: Bool { self == .up || self == .down }
+  var increases: Bool { self == .down || self == .right }
+  func extent(_ bounds: BoundsPayload) -> CGFloat { vertical ? bounds.height : bounds.width }
+}
+
+func nextScrollValue(current: Double, range: ClosedRange<Double>, viewport: CGFloat, document: CGFloat,
+                     direction: ScrollDirection, pages: Int) -> Double? {
+  guard viewport.isFinite, document.isFinite, viewport > 0, document > viewport, pages > 0,
+    range.lowerBound < range.upperBound, range.contains(current) else { return nil }
+  let page = (range.upperBound - range.lowerBound) * viewport / (document - viewport)
+  let next = current + (direction.increases ? page : -page) * Double(pages)
+  return min(range.upperBound, max(range.lowerBound, next))
+}
+
+func axNumber(_ element: AXUIElement, _ attribute: String) -> Double? {
+  guard let number = axValue(element, attribute) as? NSNumber, number.doubleValue.isFinite else { return nil }
+  return number.doubleValue
+}
+
+func scrollBar(for area: AXUIElement, direction: ScrollDirection) -> AXUIElement? {
+  let attribute = direction.vertical ? kAXVerticalScrollBarAttribute : kAXHorizontalScrollBarAttribute
+  if let bar = axElementValue(area, attribute as String) { return bar }
+  let orientation = direction.vertical ? kAXVerticalOrientationValue : kAXHorizontalOrientationValue
+  return axChildren(area).first {
+    axString($0, kAXRoleAttribute as String) == kAXScrollBarRole as String &&
+      axString($0, kAXOrientationAttribute as String) == orientation as String
+  }
+}
+
+func scrollSnapshot(appRef: String, method: String, movement: String) -> ResultPayload {
+  var result = getAppStateResult(appRef: appRef)
+  if result.ok {
+    result.toolName = "scroll"
+    result.data = (result.data ?? [:]).merging(["scrollMethod": .string(method), "scrollMovement": .string(movement)]) { _, new in new }
+    if movement == "unverified" {
+      result.warnings.append("A scroll event was sent. This control has no readable scroll position; check the returned snapshot for movement.")
+    }
+  }
+  return result
+}
+
+func windowScrollEvent(direction: String, pages: Int, viewport: CGFloat, at point: CGPoint, in window: WindowEntry) -> CGEvent? {
+  guard pages > 0, viewport.isFinite, viewport > 0 else { return nil }
+  let delta = Int32(min(CGFloat(Int32.max), max(1, (viewport * CGFloat(pages)).rounded())))
   let axes: (Int32, Int32)
   switch direction.lowercased() {
   case "up": axes = (delta, 0)
@@ -2578,42 +2635,85 @@ func scrollResult(params: [String: JSONValue]) -> ResultPayload {
     return makeErrorResult(toolName: "scroll", code: "internal_error", message: "Missing direction parameter")
   }
 
-  let pages: Int
-  if case .number(let rawPages)? = params["pages"] {
-    pages = max(Int(rawPages), 1)
-  } else {
-    pages = 1
+  guard let axis = ScrollDirection(rawValue: direction.lowercased()) else {
+    return makeErrorResult(toolName: "scroll", code: "unsupported_action", message: "Unknown scroll direction: \(direction)")
   }
-
+  var pages = 1
+  if case .number(let rawPages)? = params["pages"] {
+    guard let count = Int(exactly: rawPages), count > 0 else {
+      return makeErrorResult(toolName: "scroll", code: "unsupported_action", message: "pages must be a positive integer.")
+    }
+    pages = count
+  }
   guard let target = resolveElementTarget(appRef: appRef, elementIndex: elementIndex) else {
     return makeErrorResult(toolName: "scroll", code: "invalid_element", message: "\(elementIndex) is an invalid element ID")
   }
-
-  guard let scrollPoint = scrollInteractionPoint(for: target.element) else {
-    usleep(actionSettleDelayMicros)
-    return getAppStateResult(appRef: appRef)
+  guard let area = scrollArea(for: target.element), let bounds = axBoundsForInteraction(area),
+    let point = centerPoint(for: bounds) else {
+    return makeErrorResult(toolName: "scroll", code: "unsupported_action", message: "The target has no accessible scroll area.")
   }
-
-  guard let window = windowInfo(for: target.app.processIdentifier),
-    let event = windowScrollEvent(direction: direction, pages: pages, at: scrollPoint, in: window) else {
-    return makeErrorResult(toolName: "scroll", code: "unsupported_action", message: "Scroll requires a supported direction and a point in the target window.")
+  let bar = scrollBar(for: area, direction: axis)
+  let before = bar.flatMap { axNumber($0, kAXValueAttribute as String) }
+  var method: String?
+  if let bar, let before {
+    // AppKit NSScroller may omit AXMinValue/AXMaxValue; its value is normalized to 0...1.
+    let minimum = axNumber(bar, kAXMinValueAttribute as String) ?? 0
+    let maximum = axNumber(bar, kAXMaxValueAttribute as String) ?? 1
+    if minimum <= before && before <= maximum,
+      before == (axis.increases ? maximum : minimum) {
+      return scrollSnapshot(appRef: appRef, method: "accessibility", movement: "at_boundary")
+    }
+    var status: AXError = .actionUnsupported
+    let pageSubrole = axis.increases ? kAXIncrementPageSubrole : kAXDecrementPageSubrole
+    if pages == 1, let button = axChildren(bar).first(where: { axString($0, kAXSubroleAttribute as String) == pageSubrole as String }),
+      axActions(button).contains(kAXPressAction as String) {
+      status = AXUIElementPerformAction(button, kAXPressAction as CFString)
+      if status == .success { method = "accessibility_page" }
+    }
+    if status == .actionUnsupported || status == .notImplemented {
+      let content = axElementArray(area, kAXContentsAttribute as String).compactMap(axBounds)
+      let document = content.map(axis.extent).max() ?? 0
+      if maximum > minimum, axIsSettable(bar, kAXValueAttribute as String),
+        let next = nextScrollValue(current: before, range: minimum...maximum, viewport: axis.extent(bounds),
+                                   document: document, direction: axis, pages: pages) {
+        status = AXUIElementSetAttributeValue(bar, kAXValueAttribute as CFString, NSNumber(value: next))
+        if status == .success { method = "accessibility_value" }
+      }
+    }
+    if status != .success && status != .actionUnsupported && status != .notImplemented && status != .attributeUnsupported {
+      return makeErrorResult(toolName: "scroll", code: "accessibility_error", message: "Scroll delivery is uncertain (AX error \(status.rawValue)); inspect the app before retrying.")
+    }
   }
-  let success = withActivatedApp(appRef: appRef) { targetApp in
-    OverlayCursorController.shared.animate(to: scrollPoint, duration: 0.14)
-    guard pointerWindowReady(window, in: targetApp) else { return false }
-    event.timestamp = DispatchTime.now().uptimeNanoseconds
-    event.postToPid(window.pid)
-    let horizontal = ["left", "right"].contains(direction.lowercased())
-    OverlayCursorController.shared.pulse(horizontal ? .horizontalScroll : .verticalScroll)
-    OverlayCursorController.shared.extendVisibility()
-    return true
+  if method == nil {
+    guard let window = windowInfo(for: target.app.processIdentifier),
+      let event = windowScrollEvent(direction: direction, pages: pages, viewport: axis.extent(bounds), at: point, in: window) else {
+      return makeErrorResult(toolName: "scroll", code: "unsupported_action", message: "The scroll target is outside the selected window.")
+    }
+    let sent = withActivatedApp(appRef: appRef) { app in
+      guard pointerWindowReady(window, in: app) else { return false }
+      event.timestamp = DispatchTime.now().uptimeNanoseconds
+      event.postToPid(window.pid)
+      return true
+    }
+    guard sent else {
+      return makeErrorResult(toolName: "scroll", code: "accessibility_error", message: "Could not deliver the scroll to the focused target window.")
+    }
+    method = "window_wheel"
   }
-  if !success {
-    return makeErrorResult(toolName: "scroll", code: "accessibility_error", message: "Could not deliver the scroll to the focused target window.")
+  if let before, let bar {
+    let moved = waitForAsyncResult(timeout: 0.5, pollInterval: 0.025) {
+      guard let after = axNumber(bar, kAXValueAttribute as String) else { return false }
+      return axis.increases ? after > before : after < before
+    }
+    if !moved {
+      return makeErrorResult(toolName: "scroll", code: "accessibility_error", message: "Scroll was sent but the scrollbar did not move in the requested direction.")
+    }
   }
-
-  usleep(actionSettleDelayMicros)
-  return getAppStateResult(appRef: appRef)
+  OverlayCursorController.shared.configure(for: windowInfo(for: target.app.processIdentifier))
+  OverlayCursorController.shared.animate(to: point, duration: 0.14)
+  OverlayCursorController.shared.pulse(axis.vertical ? .verticalScroll : .horizontalScroll)
+  OverlayCursorController.shared.extendVisibility()
+  return scrollSnapshot(appRef: appRef, method: method!, movement: before == nil ? "unverified" : "verified")
 }
 
 func checkPermissionsResult() -> ResultPayload {
