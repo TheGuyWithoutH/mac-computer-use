@@ -8,6 +8,35 @@ test("exact AX/CG window matching rejects ambiguous siblings, stale refs and mal
 }, async () => {
   const helper = await readFile(new URL("../helper/ComputerUseNativeHelper.swift", import.meta.url), "utf8");
   const fixture = String.raw`
+let hitBounds = BoundsPayload(x: 268, y: 324, width: 800, height: 448)
+let hitPoint = CGPoint(x: 885, y: 449)
+func cgRow(_ pid: pid_t, _ id: UInt32, _ rect: CGRect, alpha: Double = 1) -> [String: Any] {
+  [kCGWindowOwnerPID as String: NSNumber(value: pid), kCGWindowNumber as String: NSNumber(value: id),
+   kCGWindowAlpha as String: NSNumber(value: alpha), kCGWindowBounds as String: rect.dictionaryRepresentation]
+}
+let panelBounds = CGRect(x: 268, y: 324, width: 800, height: 448)
+let parentRow = cgRow(12, 28, CGRect(x: 460, y: 296, width: 415, height: 274))
+let sheetRow = cgRow(12, 41, panelBounds)
+let opaqueCover = cgRow(22, 45, CGRect(x: 870, y: 440, width: 40, height: 40))
+let clearCover = cgRow(22, 45, CGRect(x: 870, y: 440, width: 40, height: 40), alpha: 0)
+func hitSurface(_ rows: [[String: Any]], at p: CGPoint = hitPoint) -> UInt32? {
+  try? sheetPointerSurface(rows, at: p, bounds: hitBounds, allowedOwners: [12], parentID: 28).windowID
+}
+precondition(hitSurface([clearCover, sheetRow, parentRow]) == 41)
+precondition(hitSurface([opaqueCover, sheetRow, parentRow]) == nil)
+precondition(hitSurface([sheetRow, cgRow(12, 42, panelBounds)]) == nil)
+precondition(hitSurface([cgRow(22, 41, panelBounds)]) == nil)
+precondition(hitSurface([cgRow(12, 28, panelBounds)]) == nil)
+precondition(hitSurface([sheetRow], at: .zero) == nil)
+for unsupported in [AXError.attributeUnsupported, .actionUnsupported, .notImplemented] {
+  precondition(mayUseSheetPointer(unsupported, hasSheet: true, backgroundOnly: false))
+  precondition(!mayUseSheetPointer(unsupported, hasSheet: false, backgroundOnly: false))
+  precondition(!mayUseSheetPointer(unsupported, hasSheet: true, backgroundOnly: true))
+}
+for uncertain in [AXError.success, .failure, .cannotComplete, .invalidUIElement, .illegalArgument] {
+  precondition(!mayUseSheetPointer(uncertain, hasSheet: true, backgroundOnly: false))
+}
+
 let unacknowledged = windowActionFailure(.cannotComplete, backgroundOnly: false)!
 let uncertain = makeErrorResult(toolName: "click", code: unacknowledged.code, message: unacknowledged.message)
 precondition(!uncertain.ok && uncertain.error?.code == "accessibility_error" && uncertain.error?.retryable == false)
@@ -100,6 +129,18 @@ precondition(ambiguous(documentB, [documentB], [axB, axB]))
 precondition(ambiguous(documentB, [documentB, twin], [axB]))
 precondition(ambiguous(documentB, [a, documentB], [anonymous]))
 precondition(ambiguous(window(12, "B", dx: 5), [documentB], [axB]))
+do {
+  _ = try exactAXWindowIndex(entry: window(12, "B", dx: 84), siblings: [documentB], windows: [axA, axB])
+  fatalError("A window moving to fit its sheet must not borrow its old Accessibility geometry")
+} catch let error as WindowTargetError {
+  precondition(error.code == "ambiguous_window" && error.message.contains("0 of 2") && error.message.contains("0 had matching bounds"))
+}
+do {
+  _ = try exactAXWindowIndex(entry: documentB, siblings: [documentB], windows: [axB, axB])
+  fatalError("Identical Accessibility windows must remain ambiguous")
+} catch let error as WindowTargetError {
+  precondition(error.code == "ambiguous_window" && error.message.contains("matched 2 Accessibility windows"))
+}
 func scoped(_ method: String, _ p: [String: JSONValue]) -> String? {
   windowRequestResult(Request(id: "1", method: method, params: p))?.error?.code
 }

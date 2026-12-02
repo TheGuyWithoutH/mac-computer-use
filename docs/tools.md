@@ -24,7 +24,7 @@ Every tool accepts an optional boolean `background_only`. Setting `MAC_USE_FOCUS
 
 Call `list_windows` with the app’s bundle ID. Pass the chosen `windowId` as `window_id` in `get_app_state` and in each action on that document. The native helper can read the selected window, click an element by reference and set a writable field. It refuses a scoped operation when it cannot verify the recipient. The CLI backend requires app-only calls.
 
-If the snapshot lists an attached sheet, use its `ref` as `sheet_ref` together with the same `window_id`. Read that sheet’s tree before using an element reference. In an Open panel, a filename may advertise `AXOpen`. Pass that exact action and the file’s `element_index` to `perform_secondary_action` to open it. A reopened picker needs a new reference. Refresh the inventory if the document closes or is replaced.
+If the snapshot lists an attached sheet, pass its `ref` as `sheet_ref` with the same `window_id`. Read the sheet’s tree to find the filename. Some Open panels support `perform_secondary_action` with `AXOpen`. If the panel explicitly returns `unsupported_action`, refresh the sheet, click the filename by element reference, then click the enabled Open button. If an action times out, inspect the document before acting again. A reopened picker has a new sheet reference.
 
 ## Targeting elements and points
 

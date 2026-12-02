@@ -2528,14 +2528,15 @@ func visibleFrontWindowOwner(_ windows: [[String: Any]]) -> pid_t? {
   return front?[kCGWindowOwnerPID as String] as? pid_t
 }
 
+func initializeQuietAppKit() -> Bool {
+  if NSApp != nil { return true }
+  let app = NSApplication.shared
+  return app.activationPolicy() == .prohibited || app.setActivationPolicy(.prohibited)
+}
+
 func backgroundTargetRefusal(_ target: NSRunningApplication) -> ResultPayload? {
-  // A helper serving only quiet calls has never created the AppKit overlay.
-  // Initialize that connection without a window or the ability to activate.
-  if NSApp == nil {
-    let app = NSApplication.shared
-    guard app.activationPolicy() == .prohibited || app.setActivationPolicy(.prohibited) else {
-      return backgroundOnlyRefusal("set_value", "Could not start a nonactivating focus observer. No value was written.")
-    }
+  guard initializeQuietAppKit() else {
+    return backgroundOnlyRefusal("set_value", "Could not start a nonactivating focus observer. No value was written.")
   }
   // AppKit updates running-application properties on the main run loop. The
   // input reader waits for this entire handler, so no other request can nest here.
@@ -2995,12 +2996,18 @@ struct AXWindowGeometry {
 
 func exactAXWindowIndex(entry: WindowEntry, siblings: [WindowEntry], windows: [AXWindowGeometry]) throws -> Int {
   let candidates = windows.indices.filter { matchesWindow(entry, bounds: windows[$0].bounds, title: windows[$0].title) }
+  guard !candidates.isEmpty else {
+    let sameBounds = windows.filter { matchesWindow(entry, bounds: $0.bounds, title: nil) }.count
+    throw WindowTargetError("ambiguous_window",
+      "Window \(entry.windowID) matched 0 of \(windows.count) readable Accessibility windows. \(sameBounds) had matching bounds. Refresh after the window settles.")
+  }
   guard candidates.count == 1 else {
-    throw WindowTargetError("ambiguous_window", "The selected window could not be associated with exactly one Accessibility window.")
+    throw WindowTargetError("ambiguous_window", "Window \(entry.windowID) matched \(candidates.count) Accessibility windows.")
   }
   let match = windows[candidates[0]]
-  guard siblings.filter({ matchesWindow($0, bounds: match.bounds, title: match.title) }).count == 1 else {
-    throw WindowTargetError("ambiguous_window", "Several windows match the same Accessibility window.")
+  let siblingsMatched = siblings.filter { matchesWindow($0, bounds: match.bounds, title: match.title) }.count
+  guard siblingsMatched == 1 else {
+    throw WindowTargetError("ambiguous_window", "\(siblingsMatched) Core Graphics windows match the same Accessibility window.")
   }
   return candidates[0]
 }
@@ -3191,6 +3198,132 @@ func selectSheetItem(_ item: AXUIElement, on owner: AXUIElement, attribute: Stri
   }
 }
 
+func mayUseSheetPointer(_ status: AXError, hasSheet: Bool, backgroundOnly: Bool) -> Bool {
+  hasSheet && !backgroundOnly && (status == .attributeUnsupported || status == .actionUnsupported || status == .notImplemented)
+}
+
+func elementPID(_ element: AXUIElement) -> pid_t? {
+  var pid: pid_t = 0
+  return AXUIElementGetPid(element, &pid) == .success && pid > 0 ? pid : nil
+}
+
+func axWithin(_ element: AXUIElement?, _ ancestor: AXUIElement) -> Bool {
+  var current = element
+  for _ in 0..<20 {
+    guard let node = current else { return false }
+    if CFEqual(node, ancestor) { return true }
+    current = axParent(node)
+  }
+  return false
+}
+
+func sheetHitAnchor(_ path: [AXUIElement], element: AXUIElement) -> AXUIElement {
+  // AppKit can hit-test the file's row or its icon when AX supplied the text
+  // field as the filename. Only a passive label may widen to that one item.
+  let roles = path.map { axString($0, kAXRoleAttribute as String) }
+  guard let role = roles.last, role == kAXTextFieldRole as String || role == kAXStaticTextRole as String ||
+    role == kAXImageRole as String else { return element }
+  for index in path.indices.reversed() {
+    if roles[index] == kAXButtonRole as String || roles[index] == kAXRowRole as String || roles[index] == "AXListItem" ||
+      (index > 0 && roles[index] == kAXGroupRole as String && roles[index - 1] == kAXListRole as String) {
+      return path[index]
+    }
+  }
+  return element
+}
+
+func hitsRequestedSheetItem(_ hit: AXUIElement, path: [AXUIElement], element: AXUIElement, anchor: AXUIElement) -> Bool {
+  if CFEqual(hit, element) { return true }
+  if !CFEqual(anchor, element) { return axWithin(hit, anchor) }
+  let role = axString(element, kAXRoleAttribute as String)
+  let itemGroup = role == kAXGroupRole as String && path.dropLast().last.flatMap { axString($0, kAXRoleAttribute as String) } == kAXListRole as String
+  guard itemGroup || [kAXButtonRole as String, kAXCellRole as String, kAXRowRole as String, "AXListItem"].contains(role) else { return false }
+  return axWithin(hit, element)
+}
+
+func sheetPointerSurface(_ rows: [[String: Any]], at point: CGPoint, bounds: BoundsPayload,
+                         allowedOwners: Set<pid_t>, parentID: CGWindowID) throws -> WindowEntry {
+  guard CGRect(x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height).contains(point) else {
+    throw WindowTargetError("unsupported_action", "The element is outside its sheet’s bounds.")
+  }
+  var frontID: CGWindowID?
+  var candidates: [WindowEntry] = []
+  for row in rows {
+    guard let rect = row[kCGWindowBounds as String] as? [String: Any],
+      let frame = CGRect(dictionaryRepresentation: rect as CFDictionary), frame.contains(point) else { continue }
+    if let alpha = row[kCGWindowAlpha as String] as? NSNumber, alpha.doubleValue == 0 { continue }
+    guard let id = row[kCGWindowNumber as String] as? CGWindowID, id > 0,
+      let owner = row[kCGWindowOwnerPID as String] as? pid_t, owner > 0 else {
+      throw WindowTargetError("unsupported_action", "A window covering the sheet could not be identified.")
+    }
+    if frontID == nil { frontID = id }
+    let entry = WindowEntry(pid: owner, windowID: id, ownerName: "", title: nil, bounds: frame)
+    if id != parentID, allowedOwners.contains(owner), matchesWindow(entry, bounds: bounds, title: nil) {
+      candidates.append(entry)
+    }
+  }
+  guard candidates.count == 1, let surface = candidates.first, surface.windowID == frontID else {
+    throw WindowTargetError("unsupported_action",
+      "Could not verify an unobscured sheet surface at the element (matches=\(candidates.count), frontWindow=\(frontID ?? 0)).")
+  }
+  return surface
+}
+
+func focusedSheet(_ target: ExactWindowTarget, sheet: AXUIElement, allowedOwners: Set<pid_t>) -> Bool {
+  guard !target.app.isTerminated,
+    NSWorkspace.shared.frontmostApplication?.processIdentifier == target.app.processIdentifier else { return false }
+  if let frontAX = frontmostPID(), !allowedOwners.contains(frontAX) { return false }
+  let app = AXUIElementCreateApplication(target.app.processIdentifier)
+  let focusedWindow = axElementValue(app, kAXFocusedWindowAttribute as String)
+  if let focusedWindow, !CFEqual(focusedWindow, target.window) && !CFEqual(focusedWindow, sheet) { return false }
+  if focusedWindow != nil && target.attachments.count == 1 { return true }
+  if axBool(sheet, kAXFocusedAttribute as String) == true { return true }
+  guard let focused = axFocusedElement(for: target.app) else { return false }
+  if let top = axElementValue(focused, kAXTopLevelUIElementAttribute as String), CFEqual(top, sheet) { return true }
+  return axWithin(focused, sheet)
+}
+
+func clickVisibleSheetElement(_ target: ExactWindowTarget, index: String, original: AXUIElement) throws {
+  // AppKit foreground observations refresh on the main run loop. Never activate,
+  // raise or materialize a surface to make an otherwise unsafe click possible.
+  guard initializeQuietAppKit() else { throw WindowTargetError("unsupported_action", "Could not start a nonactivating focus observer.") }
+  RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.015))
+  let current = try target.refreshed()
+  guard let sheet = current.sheet, let path = axPathByIndex(root: sheet.element, index: index),
+    let element = path.last, CFEqual(element, original), axBool(element, kAXEnabledAttribute as String) != false,
+    let itemBounds = axBounds(element), let point = centerPoint(for: itemBounds), isFinitePoint(point),
+    let bounds = axBounds(sheet.element), let sheetOwner = elementPID(sheet.element) else {
+    throw WindowTargetError("invalid_element", "The sheet element changed or has no verifiable bounds.")
+  }
+  let anchor = sheetHitAnchor(path, element: element)
+  func checkedSurface() throws -> WindowEntry {
+    var hit: AXUIElement?
+    let hitStatus = AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(point.x), Float(point.y), &hit)
+    guard hitStatus == .success, let hit, hitsRequestedSheetItem(hit, path: path, element: element, anchor: anchor) else {
+      throw WindowTargetError("unsupported_action", "The visible item at the click point could not be verified (AX hit-test \(hitStatus.rawValue)).")
+    }
+    let owners = Set([sheetOwner, target.app.processIdentifier, elementPID(hit), elementPID(element)].compactMap { $0 })
+    guard focusedSheet(current, sheet: sheet.element, allowedOwners: owners) else {
+      throw WindowTargetError("unsupported_action", "The original document and its attached sheet are not verifiably frontmost.")
+    }
+    let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+    return try sheetPointerSurface(rows, at: point, bounds: bounds, allowedOwners: owners, parentID: target.entry.windowID)
+  }
+  let receiver = try checkedSurface()
+  let number = nextPointerEventNumber()
+  guard CGPreflightPostEventAccess(),
+    let down = windowPointerEvent(.leftMouseDown, at: point, in: receiver, number: number, pressure: 1),
+    let up = windowPointerEvent(.leftMouseUp, at: point, in: receiver, number: number) else {
+    throw WindowTargetError("unsupported_action", "The sheet-addressed click could not be prepared.")
+  }
+  let finalReceiver = try checkedSurface()
+  guard finalReceiver.windowID == receiver.windowID, finalReceiver.pid == receiver.pid, finalReceiver.bounds == receiver.bounds else {
+    throw WindowTargetError("stale_sheet", "The sheet surface changed before the click.")
+  }
+  down.postToPid(receiver.pid)
+  up.postToPid(receiver.pid)
+}
+
 func clickWindowElement(_ path: [AXUIElement], inSheet: Bool) throws -> AXError {
   guard let element = path.last else { throw WindowTargetError("invalid_element", "The selected element was not found.") }
   if inSheet {
@@ -3214,12 +3347,11 @@ func clickWindowElement(_ path: [AXUIElement], inSheet: Bool) throws -> AXError 
       if index > 0, let status = try selectSheetItem(item, on: path[index - 1], attribute: kAXSelectedChildrenAttribute as String) { return status }
     }
     if isListItem {
-      throw WindowTargetError("unsupported_action",
-        "The sheet does not support selecting this item directly. Use perform_secondary_action with one of its advertised actions when appropriate.")
+      return .actionUnsupported
     }
   }
   guard let action = primaryAXAction(for: element) else {
-    throw WindowTargetError("unsupported_action", "The selected element has no supported scoped click action.")
+    return .actionUnsupported
   }
   return AXUIElementPerformAction(element, action as CFString)
 }
@@ -3260,6 +3392,7 @@ func applyWindowAction(_ request: Request, target: ExactWindowTarget, background
   let previous = backgroundOnly ? nil : frontmostPID().flatMap(NSRunningApplication.init(processIdentifier:))
   var restore = true
   var attempted = false
+  var usedSheetPointer = false
   defer {
     if attempted, restore, let previous, previous.processIdentifier != target.app.processIdentifier,
       frontmostPID() == target.app.processIdentifier { _ = activateForInput(previous) }
@@ -3269,7 +3402,14 @@ func applyWindowAction(_ request: Request, target: ExactWindowTarget, background
   case "click":
     if case .number(let count)? = request.params["click_count"], count != 1 { throw WindowTargetError("unsupported_action", "Window-scoped clicks support a single left click.") }
     if case .string(let button)? = request.params["mouse_button"], button != "left" { throw WindowTargetError("unsupported_action", "Window-scoped clicks support a single left click.") }
-    status = try clickWindowElement(path, inSheet: target.sheet != nil)
+    let direct = try clickWindowElement(path, inSheet: target.sheet != nil)
+    if mayUseSheetPointer(direct, hasSheet: target.sheet != nil, backgroundOnly: backgroundOnly) {
+      try clickVisibleSheetElement(fresh, index: index, original: element)
+      usedSheetPointer = true
+      status = .success
+    } else {
+      status = direct
+    }
   case "set_value":
     guard case .string(let value)? = request.params["value"], axIsSettable(element, kAXValueAttribute as String) else {
       throw WindowTargetError(backgroundOnly ? "requires_foreground" : "unsupported_action", "A writable Accessibility value is required.")
@@ -3295,6 +3435,7 @@ func applyWindowAction(_ request: Request, target: ExactWindowTarget, background
   RunLoop.current.run(until: Date(timeIntervalSinceNow: Double(actionSettleDelayMicros) / 1_000_000))
   do {
     var result = try target.refreshed().snapshot()
+    if usedSheetPointer { result.data = ["clickDelivery": .string("sheet_window_pointer")] }
     result.toolName = tool
     return result
   } catch let error as WindowTargetError {

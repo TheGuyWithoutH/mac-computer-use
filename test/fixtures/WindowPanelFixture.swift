@@ -41,6 +41,84 @@ func summary(_ element: AXUIElement) -> [String: Any] {
   if let r = rect(element) { info["frame"] = r }
   return info
 }
+func reportPoint(pid: pid_t, point: CGPoint) throws {
+  guard NSRunningApplication(processIdentifier: pid)?.bundleIdentifier?.hasPrefix("org.example.mac-use-") == true else {
+    stop("Point diagnostics require a running Mac Use fixture")
+  }
+  let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+  let windows: [[String: Any]] = list.compactMap { row in
+    guard let bounds = row[kCGWindowBounds as String] as? NSDictionary,
+          let frame = CGRect(dictionaryRepresentation: bounds), frame.contains(point) else { return nil }
+    return ["pid": row[kCGWindowOwnerPID as String] ?? -1, "id": row[kCGWindowNumber as String] ?? -1,
+            "alpha": row[kCGWindowAlpha as String] ?? -1,
+            "layer": row[kCGWindowLayer as String] ?? -1, "bounds": [frame.minX, frame.minY, frame.width, frame.height]]
+  }
+  // Retain only geometry, roles and process IDs outside the fixture.
+  func geometry(_ node: AXUIElement) -> [String: Any] {
+    var owner: pid_t = 0
+    _ = AXUIElementGetPid(node, &owner)
+    var row: [String: Any] = ["pid": owner]
+    row["role"] = attributeValue(node, kAXRoleAttribute) as? String
+    row["subrole"] = attributeValue(node, kAXSubroleAttribute) as? String
+    row["bounds"] = rect(node)
+    if owner == pid { row["id"] = attributeValue(node, kAXIdentifierAttribute) as? String }
+    return row
+  }
+  let system = AXUIElementCreateSystemWide(), fixture = AXUIElementCreateApplication(pid)
+  AXUIElementSetMessagingTimeout(system, 0.35)
+  var hit: AXUIElement?
+  let status = AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &hit)
+  var path: [[String: Any]] = [], seen: [AXUIElement] = []
+  while let node = hit, seen.count < 14, !seen.contains(where: { CFEqual($0, node) }) {
+    seen.append(node)
+    path.append(geometry(node))
+    hit = linkedElement(node, kAXParentAttribute)
+  }
+  var result: [String: Any] = ["point": [point.x, point.y], "cgFrontToBack": windows, "axHitStatus": status.rawValue, "axHitToRoot": path]
+  result["fixtureFocusedWindow"] = linkedElement(fixture, kAXFocusedWindowAttribute).map(geometry)
+  result["systemFocusedApp"] = linkedElement(system, kAXFocusedApplicationAttribute).map(geometry)
+  FileHandle.standardOutput.write(try json(result))
+}
+
+// Sample independently of the fixture's AppKit run loop while it services the addressed action.
+final class PointerWitness {
+  private let queue = DispatchQueue(label: "mac-use.fixture.pointer")
+  private var timer: DispatchSourceTimer?
+  private var origin = CGPoint.zero, last = CGPoint.zero
+  private var maxTravel: CGFloat = 0
+  private var samples = 0, missing = 0
+  private func sample() {
+    guard let point = CGEvent(source: nil)?.location else { missing += 1; return }
+    if samples == 0 { origin = point }
+    last = point
+    maxTravel = max(maxTravel, hypot(point.x - origin.x, point.y - origin.y))
+    samples += 1
+  }
+  func start() -> [String: Any] {
+    queue.sync {
+      precondition(timer == nil)
+      maxTravel = 0
+      samples = 0
+      missing = 0
+      sample()
+      let sampler = DispatchSource.makeTimerSource(queue: queue)
+      sampler.schedule(deadline: .now(), repeating: .milliseconds(5))
+      sampler.setEventHandler { [weak self] in self?.sample() }
+      timer = sampler
+      sampler.resume()
+      return ["origin": [origin.x, origin.y], "samples": samples, "missing": missing]
+    }
+  }
+  func finish() -> [String: Any] {
+    queue.sync {
+      timer?.cancel()
+      timer = nil
+      sample()
+      return ["origin": [origin.x, origin.y], "last": [last.x, last.y], "maxTravel": maxTravel, "samples": samples, "missing": missing]
+    }
+  }
+}
+
 // Read-only diagnostics for a disposable desktop. Never enumerates the global AX tree.
 func reportAX(pid: pid_t) throws {
   guard NSRunningApplication(processIdentifier: pid)?.bundleIdentifier?.hasPrefix("org.example.mac-use-") == true
@@ -172,6 +250,8 @@ final class Fixture: NSObject, NSApplicationDelegate {
   let output: URL, directory: URL
   var documents: [String: Document] = [:], previous = Data(), commands = 0
   var timer: Timer?
+  let pointerWitness = PointerWitness()
+  var pointerReport: [String: Any] = [:]
   init(output: URL, directory: URL) { self.output = output; self.directory = directory }
   func makeDocument(_ id: String) -> Document {
     let display = NSScreen.screens[0].visibleFrame
@@ -194,6 +274,8 @@ final class Fixture: NSObject, NSApplicationDelegate {
   }
   func command(_ line: String) {
     switch line {
+    case "begin pointer witness": pointerReport = pointerWitness.start()
+    case "finish pointer witness": pointerReport = pointerWitness.finish()
     case "front A":
       NSApp.activate(ignoringOtherApps: true)
       documents["A"]?.window.makeKeyAndOrderFront(nil)
@@ -214,7 +296,7 @@ final class Fixture: NSObject, NSApplicationDelegate {
   func record() {
     let state: [String: Any] = ["pid": ProcessInfo.processInfo.processIdentifier, "commands": commands,
       "front": NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "",
-      "documents": documents.mapValues { $0.snapshot }]
+      "documents": documents.mapValues { $0.snapshot }, "pointerWitness": pointerReport]
     do {
       let data = try json(state)
       if data != previous { try data.write(to: output, options: .atomic); previous = data }
@@ -222,6 +304,12 @@ final class Fixture: NSObject, NSApplicationDelegate {
   }
 }
 let args = CommandLine.arguments
+if args.count == 5, args[1] == "--point", let pid = Int32(args[2]), let x = Double(args[3]), let y = Double(args[4]),
+   x.isFinite, y.isFinite {
+  _ = NSApplication.shared.setActivationPolicy(.prohibited)
+  do { try reportPoint(pid: pid, point: CGPoint(x: x, y: y)) } catch { stop(String(describing: error)) }
+  exit(0)
+}
 if args.count == 3, args[1] == "--ax", let pid = Int32(args[2]) {
   _ = NSApplication.shared.setActivationPolicy(.prohibited)
   do { try reportAX(pid: pid) } catch { stop(String(describing: error)) }
@@ -236,7 +324,7 @@ if args.count == 6, args[1] == "--pixel", let x = Int(args[3]), let y = Int(args
   guard match else { stop("Wrong window marker at \(x),\(y): \(c)") }
   exit(0)
 }
-guard args.count == 3 else { stop("Usage: <status.json> <new-input-directory> | --ax <fixture-pid> | --pixel <png> <x> <y> A|B") }
+guard args.count == 3 else { stop("Usage: <status.json> <new-input-directory> | --ax <fixture-pid> | --point <fixture-pid> <x> <y> | --pixel <png> <x> <y> A|B") }
 let directory = URL(fileURLWithPath: args[2], isDirectory: true)
 do {
   try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
