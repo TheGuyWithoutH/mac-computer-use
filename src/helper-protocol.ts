@@ -3,6 +3,7 @@ import type { ComputerUseToolResult } from "./contract.js";
 export type HelperMethod =
   | "check_permissions"
   | "list_apps"
+  | "list_windows"
   | "get_app_state"
   | "click"
   | "drag"

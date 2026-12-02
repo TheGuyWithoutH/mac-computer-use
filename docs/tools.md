@@ -10,6 +10,7 @@ Every tool accepts an optional boolean `background_only`. Setting `MAC_USE_FOCUS
 | --- | --- | --- | --- |
 | `check_permissions` | None | Reads the helpers’ Accessibility and Screen Recording grants without prompting. Check the booleans in `data.accessibility` and `data.screenRecording`. | Supported |
 | `list_apps` | None | Returns running apps and available recent-use metadata in `data.apps`. Leaves focus and the cursor overlay alone. | Supported |
+| `list_windows` | `app` | Lists window IDs, titles and bounds for one running app. | Supported |
 | `get_app_state` | `app` | Returns the AX tree, window title and optional PNG. A window in the Stage Manager strip may be brought onto the current stage for capture. | Reads without showing the overlay or revealing the window. An image may be unavailable. |
 | `click` | `app`, `element_index?`, `x?`, `y?`, `mouse_button?`, `click_count?` | Supply an element reference or both coordinates. A single left click tries the element’s AX primary action first. Pointer clicks focus the target. Buttons are `left` (default), `right` or `middle`. Count is a positive integer, default `1`. | Returns `requires_foreground` |
 | `drag` | `app`, `from_x`, `from_y`, `to_x`, `to_y` | Sends a left-button drag between two points inside the target window. | Returns `requires_foreground` |
@@ -18,6 +19,12 @@ Every tool accepts an optional boolean `background_only`. Setting `MAC_USE_FOCUS
 | `set_value` | `app`, `element_index`, `value` | Replaces the whole AX value of a writable field. Can retry with focus. | Attempts one direct write to a verified writable field in a background app. |
 | `scroll` | `app`, `element_index`, `direction`, `pages?` | Targets the element’s scroll area. Direction is `up`, `down`, `left` or `right`. Pages is a positive integer, default `1`. Check `data.scrollMovement` for `verified`, `at_boundary` or `unverified`. | Returns `requires_foreground` |
 | `perform_secondary_action` | `app`, `element_index`, `action` | Invokes a named AX action from the element’s `actions` list. `Raise` explicitly brings the target forward and leaves it there. | Returns `requires_foreground` |
+
+## Selecting a window or sheet
+
+Call `list_windows` with the app’s bundle ID. Pass the chosen `windowId` as `window_id` in `get_app_state` and in each action on that document. The native helper can read the selected window, click an element by reference and set a writable field. It refuses a scoped operation when it cannot verify the recipient. The CLI backend requires app-only calls.
+
+If the snapshot lists an attached sheet, use its `ref` as `sheet_ref` together with the same `window_id`. Read that sheet’s tree before using an element reference. A reopened picker needs a new reference. Refresh the inventory if the document closes or is replaced.
 
 ## Targeting elements and points
 

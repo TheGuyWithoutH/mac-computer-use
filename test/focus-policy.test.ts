@@ -15,6 +15,7 @@ import { createServer } from "../src/server.js";
 const tools: Record<ComputerUseToolName, Record<string, unknown>> = {
   check_permissions: {},
   list_apps: {},
+  list_windows: { app: "fixture" },
   get_app_state: { app: "fixture" },
   click: { app: "fixture", x: 1, y: 2 },
   drag: { app: "fixture", from_x: 1, from_y: 2, to_x: 3, to_y: 4 },
@@ -73,6 +74,9 @@ for await (const line of createInterface({ input: process.stdin })) {
       assert.ok(!tool.inputSchema.required?.includes("background_only"), tool.name);
       for (const requestFlag of [undefined, true, false]) {
         const params = { ...tools[tool.name as ComputerUseToolName] };
+        if (Object.hasOwn(params, "app") && tool.name !== "list_windows") {
+          Object.assign(params, { window_id: 41, sheet_ref: "fixture-sheet" });
+        }
         if (requestFlag !== undefined) params.background_only = requestFlag;
         const response = await client.callTool({ name: tool.name, arguments: params });
         assert.ok(!response.isError, tool.name);
@@ -88,7 +92,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     setEnv(t, "PATH", ""); // A regression cannot look up osascript or screencapture.
     const client = await connect(t, new CliComputerUseBackend());
     for (const [name, args] of Object.entries(tools)) {
-      if (name === "check_permissions") continue; // Native-only tool.
+      if (name === "check_permissions" || name === "list_windows") continue; // Native-only tools.
       const response = await client.callTool({ name, arguments: { ...args, background_only: !forced } });
       const result = response.structuredContent as unknown as ComputerUseToolResult;
       assert.equal(response.isError, true, name);
@@ -99,6 +103,22 @@ for await (const line of createInterface({ input: process.stdin })) {
     }
   });
 }
+
+test("explicit window and sheet requests never reach legacy CLI operations", async (t) => {
+  setEnv(t, "MAC_USE_FOCUS_POLICY");
+  setEnv(t, "PATH", "");
+  const client = await connect(t, new CliComputerUseBackend());
+  for (const [name, args] of Object.entries(tools)) {
+    if (!Object.hasOwn(args, "app") || name === "list_windows") continue;
+    for (const target of [{ window_id: 42 }, { sheet_ref: "old-ref" }]) {
+      const response = await client.callTool({ name, arguments: { ...args, ...target } });
+      const result = response.structuredContent as unknown as ComputerUseToolResult;
+      assert.equal(response.isError, true, name);
+      assert.ok(!result.ok);
+      assert.equal(result.error.code, "unsupported_action", name);
+    }
+  }
+});
 
 test("an unknown focus policy fails during backend startup", (t) => {
   setEnv(t, "MAC_USE_FOCUS_POLICY", "backgroud-only");

@@ -38,7 +38,7 @@ try {
       assert.equal(client.getServerVersion()?.version, pkg.version);
       const { tools } = await client.listTools();
       assert.deepEqual(tools.map(tool => tool.name).sort(), [
-        "check_permissions", "click", "drag", "get_app_state", "list_apps", "perform_secondary_action",
+        "check_permissions", "click", "drag", "get_app_state", "list_apps", "list_windows", "perform_secondary_action",
         "press_key", "scroll", "set_value", "type_text",
       ]);
       const check = await client.callTool({ name: "check_permissions", arguments: {} }, undefined, { timeout: 180000 });

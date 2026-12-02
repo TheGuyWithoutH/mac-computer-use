@@ -428,6 +428,14 @@ struct SnapshotPayload: Encodable {
   let windowTitle: String?
   let treeText: String
   let elements: [ElementPayload]
+  var windowId: CGWindowID?
+  var sheets: [SheetPayload]?
+}
+
+struct SheetPayload: Encodable {
+  let ref: String
+  let role: String
+  let title: String?
 }
 
 struct ElementPayload: Encodable {
@@ -1321,14 +1329,14 @@ func captureStageThumbnail(_ entry: WindowEntry, displays: [CGRect], backgroundO
     warning: image == nil ? "The window bounds changed, but a full-size screenshot could not be verified. Refresh the window state before using screenshot coordinates." : nil)
 }
 
-func readWindowCapture(app: NSRunningApplication?, entry: WindowEntry, backgroundOnly: Bool) -> WindowCapture {
+func readWindowCapture(app: NSRunningApplication?, entry: WindowEntry, backgroundOnly: Bool, exactWindow: AXUIElement? = nil) -> WindowCapture {
   let displays = quartzDisplayFrames()
   guard let display = stageManagerDisplay(for: entry.bounds, displays: displays) else {
     return WindowCapture(entry: entry, image: captureWindowScreenshot(entry, backgroundOnly: backgroundOnly), warning: nil)
   }
   return captureStageThumbnail(entry, displays: displays, backgroundOnly: backgroundOnly, readFullSize: {
     guard let app, app.processIdentifier == entry.pid else { return nil }
-    let window = axRootElement(for: app)
+    let window = exactWindow ?? axRootElement(for: app)
     if let title = entry.title, !title.isEmpty, let axTitle = axString(window, kAXTitleAttribute as String),
       !axTitle.isEmpty, axTitle != title { return nil }
     guard axString(window, kAXRoleAttribute as String) == kAXWindowRole as String,
@@ -1663,11 +1671,12 @@ func walkPresentedAXTree(
   maxDepth: Int = 12,
   maxPresentedElements: Int = 400,
   maxChildrenPerNode: Int = 120,
-  visitor: (_ element: AXUIElement, _ index: String, _ semanticID: String, _ depth: Int) -> Void
+  visitor: (_ element: AXUIElement, _ index: String, _ semanticID: String, _ depth: Int, _ ancestors: [AXUIElement]) -> Void
 ) -> [String] {
   var nextIndex = 0
   var usedIDs: [String: Int] = [:]
   var warnings: [String] = []
+  var ancestors: [AXUIElement] = []
 
   func walk(_ element: AXUIElement, depth: Int, presentedDepth: Int) {
     if nextIndex >= maxPresentedElements || depth > maxDepth {
@@ -1685,9 +1694,11 @@ func walkPresentedAXTree(
       let index = "\(nextIndex)"
       nextIndex += 1
       let semanticID = nextSemanticID(for: element, usedIDs: &usedIDs)
-      visitor(element, index, semanticID, currentDepth)
+      visitor(element, index, semanticID, currentDepth, ancestors)
     }
 
+    ancestors.append(element)
+    defer { ancestors.removeLast() }
     for child in children.prefix(maxChildrenPerNode) {
       walk(child, depth: depth + 1, presentedDepth: currentDepth + 1)
       if nextIndex >= maxPresentedElements {
@@ -1700,11 +1711,10 @@ func walkPresentedAXTree(
   return warnings
 }
 
-func buildAXSnapshot(for app: NSRunningApplication) -> AXSnapshotData {
-  let root = axRootElement(for: app)
+func buildAXSnapshot(root: AXUIElement) -> AXSnapshotData {
   var elements: [ElementPayload] = []
   var lines: [String] = []
-  let warnings = walkPresentedAXTree(root: root) { element, index, semanticID, depth in
+  let warnings = walkPresentedAXTree(root: root) { element, index, semanticID, depth, _ in
     let value = axValue(element, kAXValueAttribute as String)
     let normalizedValue: JSONValue?
     if let stringValue = value as? String {
@@ -1752,15 +1762,18 @@ func buildAXSnapshot(for app: NSRunningApplication) -> AXSnapshotData {
 }
 
 func axElementByIndex(for app: NSRunningApplication, index targetIndex: String) -> AXUIElement? {
-  let root = axRootElement(for: app)
-  var found: AXUIElement?
+  axPathByIndex(root: axRootElement(for: app), index: targetIndex)?.last
+}
+
+func axPathByIndex(root: AXUIElement, index targetIndex: String) -> [AXUIElement]? {
+  var found: [AXUIElement]?
   var ambiguous = false
   // All-digit references are traversal indices, including when an app labels a button "1".
   let isIndex = !targetIndex.isEmpty && targetIndex.allSatisfy { "0123456789".contains($0) }
-  _ = walkPresentedAXTree(root: root) { element, index, semanticID, _ in
+  _ = walkPresentedAXTree(root: root) { element, index, semanticID, _, ancestors in
     if (isIndex ? index : semanticID) == targetIndex {
       ambiguous = found != nil
-      found = element
+      found = ancestors + [element]
     }
   }
   return ambiguous ? nil : found
@@ -1924,20 +1937,25 @@ func getAppStateResult(
   appRef: String,
   resolvedApp: NSRunningApplication?,
   resolvedEntry: WindowEntry?,
-  backgroundOnly: Bool = false
+  backgroundOnly: Bool = false,
+  exactWindow: AXUIElement? = nil,
+  sheet: AXUIElement? = nil,
+  sheets: [SheetPayload]? = nil
 ) -> ResultPayload {
   guard let pid = resolvedEntry?.pid ?? (backgroundOnly ? resolvedApp?.processIdentifier : nil) else {
     return makeErrorResult(toolName: "get_app_state", code: "app_not_found", message: "appNotFound(\"\(appRef)\")")
   }
 
   let app = resolvedApp ?? runningApp(for: pid)
-  let capture = resolvedEntry.map { readWindowCapture(app: app, entry: $0, backgroundOnly: backgroundOnly) }
+  let capture = sheet == nil ? resolvedEntry.map {
+    readWindowCapture(app: app, entry: $0, backgroundOnly: backgroundOnly, exactWindow: exactWindow)
+  } : nil
   if !backgroundOnly, let capture { revealObservationPoint(appRef: appRef, entry: capture.entry) }
   let title = resolvedEntry?.title
   let bundleId = app?.bundleIdentifier ?? appRef
   let appName = app?.localizedName ?? resolvedEntry?.ownerName ?? appRef
   let screenshot = capture?.image
-  let axSnapshot = app.map(buildAXSnapshot)
+  let axSnapshot = (sheet ?? exactWindow ?? app.map(axRootElement(for:))).map { buildAXSnapshot(root: $0) }
   let bodyText = axSnapshot?.treeText ?? ""
   let treeText = bodyText.isEmpty
     ? "App=\(bundleId) (pid \(pid))\nWindow: \"\(title ?? "<unknown>")\", App: \(appName)."
@@ -1948,13 +1966,14 @@ func getAppStateResult(
     ok: true,
     toolName: "get_app_state",
     app: AppPayload(name: appName, bundleId: app?.bundleIdentifier, pid: Int(pid)),
-    snapshot: SnapshotPayload(windowTitle: title, treeText: treeText, elements: axSnapshot?.elements ?? []),
+    snapshot: SnapshotPayload(windowTitle: title, treeText: treeText, elements: axSnapshot?.elements ?? [],
+      windowId: resolvedEntry?.windowID, sheets: sheets),
     artifacts: screenshot,
     data: nil,
     warnings: [
       axSnapshot == nil ? "Accessibility tree extraction is unavailable for this app instance." : nil,
       axSnapshot?.warnings.first,
-      capture?.warning ?? (screenshot == nil ? "Window capture was unavailable. Check Screen Recording with check_permissions and make sure the target window is visible." : nil)
+      sheet != nil ? "This snapshot contains the attached sheet’s Accessibility tree." : capture?.warning ?? (screenshot == nil ? "Window capture was unavailable. Check Screen Recording with check_permissions and make sure the target window is visible." : nil)
     ].compactMap { $0 },
     meta: MetaPayload(observedShape: "state+image", rawText: rawText),
     error: nil
@@ -2885,12 +2904,343 @@ func backgroundOnlyResult(_ request: Request) -> ResultPayload? {
   }
 }
 
+struct WindowTargetError: Error {
+  let code: String
+  let message: String
+
+  init(_ code: String, _ message: String) { self.code = code; self.message = message }
+}
+
+func exactApp(_ ref: String) throws -> NSRunningApplication {
+  let apps = NSWorkspace.shared.runningApplications.filter { !$0.isTerminated }
+  let name = ref.lowercased()
+  let bundles = apps.filter { $0.bundleIdentifier?.lowercased() == name }
+  let matches = bundles.isEmpty ? apps.filter { $0.localizedName?.lowercased() == name } : bundles
+  guard !matches.isEmpty else { throw WindowTargetError("app_not_found", "The requested app is not running.") }
+  guard matches.count == 1 else { throw WindowTargetError("ambiguous_window", "The app reference matches several running processes.") }
+  return matches[0]
+}
+
+func exactWindowEntries(for app: NSRunningApplication) -> [WindowEntry] {
+  let rows = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+  return rows.compactMap { row in
+    guard row[kCGWindowOwnerPID as String] as? pid_t == app.processIdentifier,
+      row[kCGWindowLayer as String] as? Int == 0, let id = row[kCGWindowNumber as String] as? CGWindowID, id != 0,
+      let rect = row[kCGWindowBounds as String] as? [String: Any],
+      let bounds = CGRect(dictionaryRepresentation: rect as CFDictionary), !bounds.isEmpty else { return nil }
+    return WindowEntry(pid: app.processIdentifier, windowID: id, ownerName: app.localizedName ?? "",
+      title: row[kCGWindowName as String] as? String, bounds: bounds)
+  }
+}
+
+func matchesWindow(_ entry: WindowEntry, bounds: BoundsPayload, title: String?) -> Bool {
+  if let cg = entry.title, !cg.isEmpty, let ax = title, !ax.isEmpty, cg != ax { return false }
+  return abs(entry.bounds.minX - bounds.x) <= 1 && abs(entry.bounds.minY - bounds.y) <= 1 &&
+    abs(entry.bounds.width - bounds.width) <= 1 && abs(entry.bounds.height - bounds.height) <= 1
+}
+
+struct AXWindowGeometry {
+  let bounds: BoundsPayload
+  let title: String?
+}
+
+func exactAXWindowIndex(entry: WindowEntry, siblings: [WindowEntry], windows: [AXWindowGeometry]) throws -> Int {
+  let candidates = windows.indices.filter { matchesWindow(entry, bounds: windows[$0].bounds, title: windows[$0].title) }
+  guard candidates.count == 1 else {
+    throw WindowTargetError("ambiguous_window", "The selected window could not be associated with exactly one Accessibility window.")
+  }
+  let match = windows[candidates[0]]
+  guard siblings.filter({ matchesWindow($0, bounds: match.bounds, title: match.title) }).count == 1 else {
+    throw WindowTargetError("ambiguous_window", "Several windows match the same Accessibility window.")
+  }
+  return candidates[0]
+}
+
+func exactAXWindow(app: NSRunningApplication, entry: WindowEntry, siblings: [WindowEntry]) throws -> AXUIElement {
+  let appElement = AXUIElementCreateApplication(app.processIdentifier)
+  var candidates: [(element: AXUIElement, geometry: AXWindowGeometry)] = []
+  for window in axElementArray(appElement, kAXWindowsAttribute as String) {
+    guard axString(window, kAXRoleAttribute as String) == kAXWindowRole as String,
+      !candidates.contains(where: { CFEqual($0.element, window) }), let bounds = axBounds(window) else { continue }
+    candidates.append((window, AXWindowGeometry(bounds: bounds, title: axString(window, kAXTitleAttribute as String))))
+  }
+  let index = try exactAXWindowIndex(entry: entry, siblings: siblings, windows: candidates.map(\.geometry))
+  return candidates[index].element
+}
+
+func attachedSheets(to window: AXUIElement, app: NSRunningApplication) -> [AXUIElement] {
+  var sheets: [AXUIElement] = []
+  func append(_ sheet: AXUIElement) {
+    if !sheets.contains(where: { CFEqual($0, sheet) }) { sheets.append(sheet) }
+  }
+  // Most AppKit sheets are direct children. Some providers expose an intervening group.
+  var pending = [(window, 0)]
+  var visited = 0
+  while let (parent, depth) = pending.popLast(), visited < 180 {
+    for child in axChildren(parent).prefix(min(80, 180 - visited)) {
+      visited += 1
+      let role = axString(child, kAXRoleAttribute as String)
+      if role == kAXSheetRole as String { append(child) }
+      else if depth < 2 && (role == kAXGroupRole as String || role == "AXUnknown" || role == "AXSplitGroup") {
+        pending.append((child, depth + 1))
+      }
+    }
+  }
+  if let focused = axFocusedElement(for: app),
+    let top = axElementValue(focused, kAXTopLevelUIElementAttribute as String),
+    axString(top, kAXRoleAttribute as String) == kAXSheetRole as String,
+    let owner = axElementValue(top, kAXWindowAttribute as String) ?? axElementValue(focused, kAXWindowAttribute as String),
+    CFEqual(owner, window) { append(top) }
+  return sheets
+}
+
+final class AttachedSheet {
+  let ref = UUID().uuidString
+  let windowID: CGWindowID
+  let pid: pid_t
+  let window: AXUIElement
+  let element: AXUIElement
+  private var observer: AXObserver?
+
+  init(entry: WindowEntry, window: AXUIElement, element: AXUIElement) {
+    self.windowID = entry.windowID
+    self.pid = entry.pid
+    self.window = window
+    self.element = element
+    var owner: pid_t = 0
+    guard AXUIElementGetPid(element, &owner) == .success else { return }
+    var created: AXObserver?
+    let status = AXObserverCreate(owner, { _, element, _, _ in
+      sheetPins.removeAll { CFEqual($0.element, element) }
+    }, &created)
+    if status == .success, let created,
+      AXObserverAddNotification(created, element, kAXUIElementDestroyedNotification as CFString, nil) == .success {
+      observer = created
+      CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(created), .defaultMode)
+    }
+  }
+
+  deinit {
+    if let observer { CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode) }
+  }
+
+  var payload: SheetPayload {
+    SheetPayload(ref: ref, role: kAXSheetRole as String, title: axString(element, kAXTitleAttribute as String))
+  }
+}
+
+private var sheetPins: [AttachedSheet] = []
+
+func sheetHandles(window: AXUIElement, entry: WindowEntry, app: NSRunningApplication) -> [AttachedSheet] {
+  let current = attachedSheets(to: window, app: app)
+  sheetPins.removeAll { pin in
+    pin.windowID == entry.windowID && (pin.pid != entry.pid || !CFEqual(pin.window, window) ||
+      !current.contains(where: { CFEqual($0, pin.element) }))
+  }
+  return current.map { element in
+    if let pin = sheetPins.first(where: { $0.pid == entry.pid && $0.windowID == entry.windowID && CFEqual($0.element, element) }) {
+      return pin
+    }
+    if sheetPins.count >= 128 { sheetPins.removeFirst() }
+    let pin = AttachedSheet(entry: entry, window: window, element: element)
+    sheetPins.append(pin)
+    return pin
+  }
+}
+
+struct ExactWindowTarget {
+  let app: NSRunningApplication
+  let entry: WindowEntry
+  let window: AXUIElement
+  let attachments: [AttachedSheet]
+  let sheet: AttachedSheet?
+  var root: AXUIElement { sheet?.element ?? window }
+
+  init(app: NSRunningApplication, windowID: CGWindowID, sheetRef: String?) throws {
+    self.app = app
+    let entries = exactWindowEntries(for: app)
+    guard !app.isTerminated, let entry = entries.first(where: { $0.windowID == windowID }) else {
+      throw WindowTargetError("window_not_found", "The window ID is unavailable in the requested app.")
+    }
+    self.entry = entry
+    self.window = try exactAXWindow(app: app, entry: entry, siblings: entries)
+    self.attachments = sheetHandles(window: window, entry: entry, app: app)
+    self.sheet = attachments.first { $0.ref == sheetRef }
+    if sheetRef != nil && sheet == nil { throw WindowTargetError("stale_sheet", "The sheet reference is no longer attached to this window.") }
+  }
+
+  func refreshed() throws -> ExactWindowTarget {
+    let fresh = try ExactWindowTarget(app: app, windowID: entry.windowID, sheetRef: sheet?.ref)
+    guard CFEqual(window, fresh.window) else { throw WindowTargetError("window_not_found", "The selected Accessibility window changed.") }
+    return fresh
+  }
+
+  func snapshot() -> ResultPayload {
+    getAppStateResult(appRef: app.bundleIdentifier ?? entry.ownerName, resolvedApp: app, resolvedEntry: entry,
+      backgroundOnly: true, exactWindow: window, sheet: sheet?.element, sheets: attachments.map(\.payload))
+  }
+}
+
+func windowsResult(_ app: NSRunningApplication) -> ResultPayload {
+  let entries = exactWindowEntries(for: app)
+  let windows: [JSONValue] = entries.map { entry in
+    .object(["windowId": .number(Double(entry.windowID)), "title": entry.title.map(JSONValue.string) ?? .null,
+      "bounds": .object(["x": .number(entry.bounds.minX), "y": .number(entry.bounds.minY),
+        "width": .number(entry.bounds.width), "height": .number(entry.bounds.height)])])
+  }
+  let lines = entries.map { "\($0.windowID) \($0.title ?? "(untitled)")" }
+  return ResultPayload(ok: true, toolName: "list_windows",
+    app: AppPayload(name: app.localizedName, bundleId: app.bundleIdentifier, pid: Int(app.processIdentifier)),
+    snapshot: nil, artifacts: nil, data: ["windows": .array(windows)], warnings: [],
+    meta: MetaPayload(observedShape: "text", rawText: lines.isEmpty ? "No windows found." : lines.joined(separator: "\n")), error: nil)
+}
+
+func clickWindowElement(_ path: [AXUIElement], inSheet: Bool) throws -> AXError {
+  guard let element = path.last else { throw WindowTargetError("invalid_element", "The selected element was not found.") }
+  if inSheet {
+    // A filename is commonly static text inside a cell inside a selectable row.
+    // Only consider ancestors traversed from this particular sheet.
+    let roles = path.map { axString($0, kAXRoleAttribute as String) }
+    if let index = roles.lastIndex(of: kAXButtonRole as String), let action = primaryAXAction(for: path[index]) {
+      return AXUIElementPerformAction(path[index], action as CFString)
+    }
+    // Table cells may also claim to be selectable. Prefer the row that represents the file.
+    for role in [kAXRowRole as String, "AXListItem", kAXCellRole as String, "AXImage"] {
+      guard let index = roles.lastIndex(of: role) else { continue }
+      let item = path[index]
+      if axIsSettable(item, kAXSelectedAttribute as String) {
+        return AXUIElementSetAttributeValue(item, kAXSelectedAttribute as CFString, kCFBooleanTrue)
+      }
+      if role == kAXRowRole as String, let container = path[..<index].last(where: { axIsSettable($0, kAXSelectedRowsAttribute as String) }) {
+        return AXUIElementSetAttributeValue(container, kAXSelectedRowsAttribute as CFString, [item] as CFArray)
+      }
+      if index > 0, axIsSettable(path[index - 1], kAXSelectedChildrenAttribute as String) {
+        return AXUIElementSetAttributeValue(path[index - 1], kAXSelectedChildrenAttribute as CFString, [item] as CFArray)
+      }
+    }
+  }
+  guard let action = primaryAXAction(for: element) else {
+    throw WindowTargetError("unsupported_action", "The selected element has no supported scoped click action.")
+  }
+  return AXUIElementPerformAction(element, action as CFString)
+}
+
+func applyWindowAction(_ request: Request, target: ExactWindowTarget, backgroundOnly: Bool) throws -> ResultPayload {
+  let tool = request.method
+  guard target.sheet != nil || target.attachments.isEmpty else {
+    throw WindowTargetError("modal_blocked", "An attached sheet is open. Inspect its sheet_ref before acting.")
+  }
+  guard case .string(let index)? = request.params["element_index"] else {
+    throw WindowTargetError("unsupported_action", "This window-scoped operation requires an Accessibility element index or ID.")
+  }
+  guard let original = axPathByIndex(root: target.root, index: index)?.last else {
+    throw WindowTargetError("invalid_element", "The element is missing, ambiguous, or disabled in the selected window or sheet.")
+  }
+  // Resolve from one root, then verify its identity and modal state again before any input.
+  let fresh = try target.refreshed()
+  guard fresh.sheet != nil || fresh.attachments.isEmpty else {
+    throw WindowTargetError("modal_blocked", "A sheet opened while resolving the selected element. Refresh the window state.")
+  }
+
+  guard let path = axPathByIndex(root: fresh.root, index: index), let element = path.last,
+    CFEqual(original, element), axBool(element, kAXEnabledAttribute as String) != false else {
+    throw WindowTargetError("invalid_element", "The selected element changed, moved, or was disabled. Refresh the selected window.")
+  }
+
+  let previous = backgroundOnly ? nil : frontmostPID().flatMap(NSRunningApplication.init(processIdentifier:))
+  var restore = true
+  defer {
+    if restore, let previous, previous.processIdentifier != target.app.processIdentifier,
+      frontmostPID() == target.app.processIdentifier { _ = activateForInput(previous) }
+  }
+  let status: AXError
+  switch tool {
+  case "click":
+    if case .number(let count)? = request.params["click_count"], count != 1 { throw WindowTargetError("unsupported_action", "Window-scoped clicks support a single left click.") }
+    if case .string(let button)? = request.params["mouse_button"], button != "left" { throw WindowTargetError("unsupported_action", "Window-scoped clicks support a single left click.") }
+    status = try clickWindowElement(path, inSheet: target.sheet != nil)
+  case "set_value":
+    guard case .string(let value)? = request.params["value"], axIsSettable(element, kAXValueAttribute as String) else {
+      throw WindowTargetError(backgroundOnly ? "requires_foreground" : "unsupported_action", "A writable Accessibility value is required.")
+    }
+    if backgroundOnly {
+      var owner: pid_t = 0
+      guard AXUIElementGetPid(element, &owner) == .success, owner == target.app.processIdentifier else {
+        throw WindowTargetError("requires_foreground", "A background write requires an element owned by the selected app.")
+      }
+      if let refusal = backgroundTargetRefusal(target.app) { return refusal }
+    }
+    status = AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, value as CFString)
+  case "perform_secondary_action":
+    guard case .string(let name)? = request.params["action"], axActions(element).contains(axActionName(for: name)) else {
+      throw WindowTargetError("unsupported_action", "The element does not advertise the requested Accessibility action.")
+    }
+    let action = axActionName(for: name)
+    restore = action != kAXRaiseAction as String
+    status = AXUIElementPerformAction(element, action as CFString)
+  default: throw WindowTargetError("unsupported_action", "This operation cannot verify a window-specific recipient.")
+  }
+  guard status == .success else {
+    let unsupported = status == .attributeUnsupported || status == .actionUnsupported || status == .notImplemented
+    throw WindowTargetError(unsupported ? (backgroundOnly ? "requires_foreground" : "unsupported_action") : "accessibility_error",
+      "The addressed operation returned Accessibility error \(status.rawValue). Inspect the window before retrying.")
+  }
+  RunLoop.current.run(until: Date(timeIntervalSinceNow: Double(actionSettleDelayMicros) / 1_000_000))
+  do {
+    var result = try target.refreshed().snapshot()
+    result.toolName = tool
+    return result
+  } catch let error as WindowTargetError {
+    // Closing a panel/window can be the requested effect. Never retry an applied action.
+    return ResultPayload(ok: true, toolName: tool, app: AppPayload(name: target.app.localizedName, bundleId: target.app.bundleIdentifier,
+      pid: Int(target.app.processIdentifier)), snapshot: nil, artifacts: nil,
+      data: ["windowId": .number(Double(target.entry.windowID)), "sheetClosed": .bool(error.code == "stale_sheet"),
+        "windowUnavailable": .bool(error.code == "window_not_found")], warnings: [error.message],
+      meta: MetaPayload(observedShape: "text", rawText: "The Accessibility action was applied. Refresh the selected window."), error: nil)
+  }
+}
+
+func windowRequestResult(_ request: Request) -> ResultPayload? {
+  let p = request.params
+  guard request.method == "list_windows" || p["window_id"] != nil || p["sheet_ref"] != nil else { return nil }
+  do {
+    var backgroundOnly = false
+    if let input = p["background_only"] {
+      guard case .bool(let flag) = input else { throw WindowTargetError("unsupported_action", "background_only must be a Boolean.") }
+      backgroundOnly = flag
+    }
+    if backgroundOnly && !["list_windows", "get_app_state", "set_value"].contains(request.method) {
+      return backgroundOnlyRefusal(request.method, "\(request.method) requires foreground access. No input was sent.")
+    }
+    guard case .string(let ref)? = p["app"] else { throw WindowTargetError("app_not_found", "The app reference is required.") }
+    if request.method == "list_windows" { return windowsResult(try exactApp(ref)) }
+    guard case .number(let raw)? = p["window_id"], let id = CGWindowID(exactly: raw), id != 0 else {
+      throw WindowTargetError("window_not_found", "Supply a positive 32-bit window_id from list_windows.")
+    }
+    var sheetRef: String?
+    if let input = p["sheet_ref"] {
+      guard case .string(let string) = input, !string.isEmpty else { throw WindowTargetError("stale_sheet", "A nonempty sheet reference is required.") }
+      sheetRef = string
+    }
+    let target = try ExactWindowTarget(app: exactApp(ref), windowID: id, sheetRef: sheetRef)
+    switch request.method {
+    case "get_app_state": return target.snapshot()
+    case "click", "perform_secondary_action", "set_value": return try applyWindowAction(request, target: target, backgroundOnly: backgroundOnly)
+    default: throw WindowTargetError("unsupported_action", "This operation cannot verify a window-specific recipient.")
+    }
+  } catch let error as WindowTargetError {
+    return makeErrorResult(toolName: request.method, code: error.code, message: error.message)
+  } catch {
+    return makeErrorResult(toolName: request.method, code: "internal_error", message: "Could not resolve the window target.")
+  }
+}
+
 func handleRequestLine(_ line: String) {
   if line.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return }
 
   do {
     let request = try decoder.decode(Request.self, from: Data(line.utf8))
-    if let result = backgroundOnlyResult(request) {
+    if let result = windowRequestResult(request) ?? backgroundOnlyResult(request) {
       writeResponse(Response(id: request.id, ok: true, result: result, error: nil))
       return
     }

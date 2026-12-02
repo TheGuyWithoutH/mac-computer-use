@@ -10,6 +10,7 @@ import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { NativeHelperBackend } from "../dist/native-helper-backend.js";
 import { testBackgroundDesktop } from "./test-background-desktop.mjs";
+import { testWindowDesktop } from "./test-window-desktop.mjs";
 
 const run = promisify(execFile);
 const hosted = process.env.GITHUB_ACTIONS === "true" && process.env.RUNNER_ENVIRONMENT === "github-hosted";
@@ -165,6 +166,7 @@ try {
     await testDisplay(screen, pid.trim());
   }
   await testBackgroundDesktop({ root, tmp, baseId, launch, until, status, run });
+  await testWindowDesktop({ root, tmp, baseId, launch, until, status, run });
 } finally {
   backend.close();
   for (const child of processes) child.kill();
