@@ -1,13 +1,10 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
-import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 
-import { createErrorResult, type ComputerUseToolResult } from "./contract.js";
+import type { ComputerUseToolResult } from "./contract.js";
 import type {
   ClickParams,
   ComputerUseBackend,
@@ -21,8 +18,8 @@ import type {
   TypeTextParams,
 } from "./backend.js";
 import type { HelperRequest, HelperResponse, HelperMethod } from "./helper-protocol.js";
+import { prepareHelpers } from "./helper-cache.js";
 
-const execFileAsync = promisify(execFile);
 const moduleDir = path.dirname(fileURLToPath(import.meta.url));
 const packageRoot = path.resolve(moduleDir, "..");
 const helperSourceDir = path.join(packageRoot, "helper");
@@ -42,6 +39,10 @@ export class NativeHelperBackend implements ComputerUseBackend {
   >();
   private nextId = 0;
   private helperReady: Promise<string> | null = null;
+
+  async checkPermissions(): Promise<ComputerUseToolResult> {
+    return this.send("check_permissions", {});
+  }
 
   async listApps(_params: ListAppsParams): Promise<ComputerUseToolResult> {
     return this.send("list_apps", {});
@@ -88,8 +89,8 @@ export class NativeHelperBackend implements ComputerUseBackend {
   }
 
   private async send(method: HelperMethod, params: Record<string, unknown>): Promise<ComputerUseToolResult> {
-    await this.ensureHelperBinary();
-    const child = this.ensureChild();
+    const helperBinary = await this.ensureHelperBinary();
+    const child = this.ensureChild(helperBinary);
     const id = `req_${++this.nextId}`;
     const request: HelperRequest = { id, method, params };
 
@@ -101,13 +102,11 @@ export class NativeHelperBackend implements ComputerUseBackend {
     return result;
   }
 
-  private ensureChild(): ChildProcessWithoutNullStreams {
+  private ensureChild(helperBinary: string): ChildProcessWithoutNullStreams {
     if (this.child) {
       return this.child;
     }
 
-    const cachePath = helperCachePath();
-    const helperBinary = path.join(cachePath, "ComputerUseNativeHelper");
     const child = spawn(helperBinary, [], {
       cwd: process.cwd(),
       stdio: ["pipe", "pipe", "pipe"],
@@ -134,7 +133,7 @@ export class NativeHelperBackend implements ComputerUseBackend {
       }
       this.pending.delete(parsed.id);
 
-      if (parsed.ok && parsed.result) {
+      if (parsed.result) {
         pending.resolve(parsed.result);
         return;
       }
@@ -168,41 +167,7 @@ export class NativeHelperBackend implements ComputerUseBackend {
       return this.helperReady;
     }
 
-    this.helperReady = (async () => {
-      const cachePath = helperCachePath();
-      await fs.mkdir(cachePath, { recursive: true });
-      const helperTargets = [
-        {
-          source: path.join(helperSourceDir, "ComputerUseNativeHelper.swift"),
-          binary: path.join(cachePath, "ComputerUseNativeHelper"),
-        },
-        {
-          source: path.join(helperSourceDir, "WindowCaptureHelper.swift"),
-          binary: path.join(cachePath, "WindowCaptureHelper"),
-        },
-      ];
-
-      for (const target of helperTargets) {
-        const [sourceStat, binaryStat] = await Promise.all([
-          fs.stat(target.source),
-          fs.stat(target.binary).catch(() => null),
-        ]);
-
-        const binaryIsFresh = binaryStat && binaryStat.mtimeMs >= sourceStat.mtimeMs;
-        if (!binaryIsFresh) {
-          await execFileAsync("swiftc", [target.source, "-o", target.binary], {
-            cwd: packageRoot,
-            env: {
-              ...process.env,
-              CLANG_MODULE_CACHE_PATH: cachePath,
-              SWIFT_MODULECACHE_PATH: cachePath,
-            },
-          });
-        }
-      }
-
-      return path.join(cachePath, "ComputerUseNativeHelper");
-    })().catch((error) => {
+    this.helperReady = prepareHelpers(helperSourceDir, helperCachePath()).catch((error) => {
       this.helperReady = null;
       throw error;
     });

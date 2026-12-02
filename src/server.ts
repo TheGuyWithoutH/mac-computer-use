@@ -1,6 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
+import { createRequire } from "node:module";
 
 import { CliComputerUseBackend } from "./cli-backend.js";
 import { NativeHelperBackend } from "./native-helper-backend.js";
@@ -54,6 +55,16 @@ function renderResultText(result: ComputerUseToolResult): string {
 }
 
 function registerTools(server: McpServer, backend: ComputerUseBackend): void {
+  if (backend instanceof NativeHelperBackend) {
+    server.tool(
+      "check_permissions",
+      "Check Accessibility and Screen Recording for the native helpers without prompting or capturing the screen.",
+      {},
+      { readOnlyHint: true, openWorldHint: false },
+      async () => toolResponse(await backend.checkPermissions()),
+    );
+  }
+
   server.tool("list_apps", "List apps on this computer.", {}, async () => {
     const result = await backend.listApps({});
     return {
@@ -170,7 +181,7 @@ function toolResponse(result: ComputerUseToolResult) {
 export async function startServer(): Promise<void> {
   const server = new McpServer({
     name: "computer-use-clone",
-    version: "0.0.0",
+    version: createRequire(import.meta.url)("../package.json").version,
   });
 
   const backend =

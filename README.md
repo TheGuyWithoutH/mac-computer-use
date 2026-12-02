@@ -1,94 +1,53 @@
 # mac-use
 
-A macOS MCP clone of Codex `@Computer Use`, built to make the same tool interfaces and desktop-control capabilities available to other coding agents.
+Mac Use gives MCP clients a local way to read and control macOS apps. It pairs a window screenshot with its Accessibility tree. An agent can press a button by its element ID, set a text field, or send pointer and keyboard input when an app needs focus.
 
-This project reproduces the Codex Computer Use tool surface with a Node MCP server and a native Swift helper so any MCP client that supports local `stdio` servers can use a similar interface on macOS.
+The project started by comparing the public behavior of Codex Computer Use with a separate implementation. The MCP server runs in Node and launches the Swift helpers included here. The native backend runs independently of Codex. [Original comparison and live probes](./COMPARE.md)
 
-![mac-computer-use screenshot](./docs/mac-computer-use-picture.png)
-## Requirements
+![Mac Use inspecting a macOS app](https://raw.githubusercontent.com/TheGuyWithoutH/mac-computer-use/main/docs/mac-computer-use-picture.png)
 
-- macOS
-- Node.js 20+ recommended
-- Xcode Command Line Tools with `swift`
-- a host app with:
-  - `Accessibility` permission
-  - `Screen Recording` permission
+## Quickstart
 
-For most source installs, the host app is whichever app launches the MCP server, for example:
+You need macOS 14 or later, Node.js 20 or later, and the Xcode Command Line Tools. The unsigned npm package builds its Swift helpers locally on first use. Run `xcode-select --install` if `xcrun --find swiftc` cannot locate the Swift compiler.
 
-- Terminal
-- iTerm
-- Warp
-- Codex
-- Cursor
-
-## Install
-
-From npm:
+Install the package, then check permissions from the terminal you plan to use:
 
 ```bash
 npm install -g mac-use
+mac-use doctor
 ```
 
-From the repo root for development:
+For a source install, start from a fresh clone:
 
 ```bash
-npm install
-npm run build
-npm run check
-npm test
-```
-
-## Permissions Setup
-
-Grant permissions to the app that will launch the MCP server.
-
-Examples:
-
-- if you run it from Terminal, enable `Terminal`
-- if you run it from Codex, enable `Codex`
-- if you run it from Cursor, enable `Cursor`
-
-macOS settings to enable:
-
-1. `System Settings > Privacy & Security > Accessibility`
-2. `System Settings > Privacy & Security > Screen Recording` or `Screen & System Audio Recording`
-
-After changing permissions, fully restart the host app.
-
-## Run
-
-Recommended source-development path:
-
-```bash
-npm run start
-```
-
-Installed package path:
-
-```bash
-mac-use
-```
-
-Alternative CLI backend:
-
-```bash
-npm run start:cli
-```
-
-The native-helper backend is the default path. The CLI backend exists mainly for comparison and fallback.
-
-Smoke test:
-
-```bash
+git clone https://github.com/TheGuyWithoutH/mac-computer-use.git
+cd mac-computer-use
+npm ci
+node bin/mac-use.js doctor
 npm run smoke
 ```
 
-Optional app override:
+The smoke test opens Calculator, lists apps and reads its accessibility tree and screenshot. To check a different app, run `npm run smoke -- TextEdit`.
 
-```bash
-npm run smoke -- TextEdit
-```
+## Permissions setup
+
+The native helpers check two separate permissions in **System Settings > Privacy & Security**.
+
+| Setting | What it enables |
+| --- | --- |
+| Accessibility | Read UI elements and interact with controls. |
+| Screen Recording (or Screen & System Audio Recording) | Include a screenshot in the app state. |
+
+1. Identify what starts the MCP server. For a shell, this is normally Terminal, iTerm or Warp. For a desktop MCP client, it can be Codex, Cursor or Claude Desktop. Enable the permissions for that host, or for the helper if macOS lists it separately.
+2. Fully quit and reopen the host after changing permissions. Restart the MCP connection so it launches fresh helpers.
+3. From a shell, run `mac-use doctor`. In a desktop MCP client, call `check_permissions` on the configured server. This runs the checks in that client's own launch context. A grant for Terminal does not establish whether Cursor or Codex has access.
+4. Call `list_apps`, then `get_app_state` for an open, visible app such as Calculator. Look for accessibility elements and a screenshot before trying a click.
+
+The doctor reports the effective permission and executable path for both helpers without requesting access or taking a screenshot. It exits with status 0 when both permissions are granted and 1 when either is missing or the check fails. If a helper fails to build, check `xcrun --find swiftc` and that the helper cache directory is writable.
+
+## Run
+
+Run `mac-use` to start the installed MCP stdio server, or `npm start` from a source checkout. A healthy server waits for the client on standard input. `npm run start:cli` selects the comparison backend. `check_permissions` is available on the default native backend.
 
 ## MCP Client Config
 
@@ -119,7 +78,7 @@ If you are running from a local checkout instead of a global install:
 
 ## What It Does
 
-The server exposes the same high-level tool set we observed from Codex Computer Use:
+The server implements the nine desktop tools observed in the original comparison:
 
 - `list_apps`
 - `get_app_state`
@@ -137,6 +96,8 @@ Under the hood:
 - the native behavior lives in [`helper/ComputerUseNativeHelper.swift`](./helper/ComputerUseNativeHelper.swift)
 - the Swift helper is compiled into `~/Library/Caches/mac-use` at runtime, or into `MAC_USE_CACHE_DIR` when that environment variable is set
 - the helper handles accessibility inspection/actions, pointer/keyboard events, screenshots, and the visible second cursor overlay
+
+In addition, the native backend exposes `check_permissions` to diagnose setup in the current MCP client.
 
 ## Tool Summary
 
@@ -180,7 +141,7 @@ Structured elements include fields such as:
 
 ### `click`
 
-Currently implemented with coordinate clicks on the native backend.
+Pass an element index or semantic ID for a single left click. The helper first tries the element’s primary Accessibility action. Coordinate clicks use pointer input. [Focus behavior for each tool](./BACKGROUND.md)
 
 ### `drag`
 
@@ -206,7 +167,7 @@ This is one of the strongest background-safe paths.
 
 ### `scroll`
 
-Native scroll at the target app/window center.
+Scrolls at the target element’s scrollable ancestor.
 
 ### `perform_secondary_action`
 
@@ -286,27 +247,9 @@ Main files:
 npm run start
 ```
 
-### Actions fail with accessibility errors
+### Actions fail or screenshots are missing
 
-Make sure the app launching the MCP server is enabled in:
-
-1. `System Settings > Privacy & Security > Accessibility`
-2. fully quit and reopen that host app
-
-Common examples:
-
-- Terminal
-- Codex
-- Cursor
-- Warp
-
-### Screenshots are missing
-
-Make sure the host app is enabled in:
-
-- `System Settings > Privacy & Security > Screen Recording`
-
-Then restart the host app.
+Run `check_permissions` inside the MCP client. A missing Accessibility grant can leave the tree empty. A missing Screen Recording grant can leave a valid tree without an image. Follow [Permissions setup](#permissions-setup) for the host that starts this client.
 
 ### `npm run smoke` fails on `get_app_state`
 
@@ -329,23 +272,10 @@ That is expected.
 - AX-backed actions like `set_value` and some `perform_secondary_action` cases can stay background-first
 - pointer and keyboard actions are still best-effort restore, not guaranteed true background control across all apps
 
-## Roadmap
+## Native distribution
 
-Recently completed:
+The current npm package builds the Swift helpers on the user's Mac. The next packaging step is a signed, notarized helper that users can install without the compiler. [Proposed distribution and migration plan](./docs/distribution.md)
 
-- made the native helper the default backend and kept the CLI backend as an explicit fallback
-- improved normal interaction latency with shorter fixed waits and native helper reuse
-- moved screenshots to ScreenCaptureKit-only window capture
-- improved app listing speed and ordering with Spotlight metadata
-- added Stage Manager thumbnail materialization without moving the hardware cursor
+## Testing
 
-Likely next steps:
-
-- expand background control capabilities closer to Codex `@Computer Use`
-- harden Stage Manager behavior across macOS versions
-- improve second cursor visualization and motion quality
-- polish source-install packaging
-- signed helper app packaging
-- notarization
-- cleaner permission onboarding
-- tighter parity for text formatting and localization
+Run `npm run check`, `npm test` and `node scripts/test-packed.mjs` to typecheck, exercise the helper, and start both installed launchers from an unrelated directory. For a full desktop check, run `npm run build` and `node scripts/test-desktop.mjs` in a logged-in macOS session with Accessibility and Screen Recording enabled. The desktop test opens two temporary windows and checks the actual button count, entered text, scroll position, drag events and foreground app.

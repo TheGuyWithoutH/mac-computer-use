@@ -3,8 +3,9 @@ import test from "node:test";
 
 import { COMPUTER_USE_TOOL_NAMES, createStubSuccessResult, normalizeObservedError } from "../src/contract.js";
 
-test("contract exposes the observed tool names", () => {
+test("contract exposes diagnostics and the observed tool names", () => {
   assert.deepEqual(COMPUTER_USE_TOOL_NAMES, [
+    "check_permissions",
     "list_apps",
     "get_app_state",
     "click",

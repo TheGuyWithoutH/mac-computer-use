@@ -1,12 +1,27 @@
 #!/usr/bin/env node
 
-import { startServer } from "./server.js";
-
 async function main(): Promise<void> {
   const command = process.argv[2];
 
   if (command === undefined || command === "server") {
+    const { startServer } = await import("./server.js");
     await startServer();
+    return;
+  }
+
+  if (command === "doctor") {
+    const { NativeHelperBackend } = await import("./native-helper-backend.js");
+    const backend = new NativeHelperBackend();
+    try {
+      const result = await backend.checkPermissions();
+      if (!result.ok) {
+        throw new Error(result.error.message);
+      }
+      console.log(result.meta.rawText);
+      process.exitCode = result.data?.accessibility === true && result.data?.screenRecording === true ? 0 : 1;
+    } finally {
+      backend.close();
+    }
     return;
   }
 
@@ -26,6 +41,7 @@ function printHelp(): void {
 Usage:
   mac-use            Start the MCP stdio server
   mac-use server     Start the MCP stdio server
+  mac-use doctor     Check native helper permissions in this launch context
   mac-use --help     Show this help
 
 Environment:

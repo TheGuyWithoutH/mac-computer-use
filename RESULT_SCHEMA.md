@@ -193,6 +193,12 @@ interface ComputerUseResultMeta {
 
 ### Read tools
 
+- `check_permissions` (native backend)
+  - returns the effective grants as `data.accessibility` and `data.screenRecording`
+  - identifies the processes checked in `data.accessibilityHelper` and `data.screenCaptureHelper`
+  - uses `ok: true` for a completed check, including when a permission is missing
+  - returns text with the result and next steps, without a snapshot or screenshot
+
 - `list_apps`
   - return `ok: true`
   - populate `data.apps`

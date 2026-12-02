@@ -2,6 +2,11 @@ import Foundation
 import ScreenCaptureKit
 import AppKit
 
+if Array(CommandLine.arguments.dropFirst()) == ["--check-permission"] {
+  print(CGPreflightScreenCaptureAccess() ? "granted" : "missing")
+  exit(0)
+}
+
 _ = NSApplication.shared
 
 struct CaptureRequest {
@@ -56,10 +61,8 @@ func pngData(from image: CGImage) -> Data? {
 }
 
 func chooseWindow(in content: SCShareableContent, request: CaptureRequest) -> SCWindow? {
-  if let windowID = request.windowID,
-    let exact = content.windows.first(where: { $0.windowID == windowID })
-  {
-    return exact
+  if let windowID = request.windowID {
+    return content.windows.first { $0.windowID == windowID && $0.owningApplication?.processID == request.pid }
   }
 
   let candidates = content.windows.filter { window in
@@ -82,10 +85,15 @@ func chooseWindow(in content: SCShareableContent, request: CaptureRequest) -> SC
   }
 }
 
-func captureDisplayWindow(_ window: SCWindow, display: SCDisplay, timeoutSeconds: TimeInterval = 2) -> CGImage? {
+func captureWindow(_ window: SCWindow, timeoutSeconds: TimeInterval = 2) -> CGImage? {
   let semaphore = DispatchSemaphore(value: 0)
-  let filter = SCContentFilter(display: display, including: [window])
+  let filter = SCContentFilter(desktopIndependentWindow: window)
   let config = SCStreamConfiguration()
+  // Tool coordinates are measured on this PNG. Emit one pixel per window point,
+  // even on Retina, so the window origin is the only offset needed for events.
+  config.ignoreShadowsSingleWindow = true
+  config.ignoreGlobalClipSingleWindow = true
+  config.scalesToFit = true
   config.width = max(Int(window.frame.width.rounded(.up)), 1)
   config.height = max(Int(window.frame.height.rounded(.up)), 1)
   config.showsCursor = false
@@ -120,13 +128,12 @@ SCShareableContent.getExcludingDesktopWindows(true, onScreenWindowsOnly: false) 
 
 guard contentSemaphore.wait(timeout: .now() + 2) == .success,
   let shareableContent,
-  let window = chooseWindow(in: shareableContent, request: request),
-  let display = shareableContent.displays.first(where: { $0.frame.intersects(window.frame) }) ?? shareableContent.displays.first
+  let window = chooseWindow(in: shareableContent, request: request)
 else {
   fail("screen capture window lookup failed")
 }
 
-guard let capturedImage = captureDisplayWindow(window, display: display),
+guard let capturedImage = captureWindow(window),
   let data = pngData(from: capturedImage)
 else {
   fail("screen capture image capture failed")
