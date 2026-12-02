@@ -13,7 +13,7 @@ The [GitHub Actions workflow](../../.github/workflows/benchmark-macos.yml) runs 
 - **Time limits.** Each MCP request and handshake has 30 seconds. The driver gets 10 minutes in preflight or 75 minutes in full mode. Individual setup commands are time-limited. The hosted measurement step also caps preparation plus measurement at 48 or 125 minutes, inside a 150-minute job limit.
 - **Artifacts.** GitHub uploads `samples.jsonl`, `summary.json`, `setup.json`, the individual logs and raw driver output even after product failures. Sample records include release version and revision. A shared fixture build or checkout failure yields runner and step diagnostics. A hard cancellation can prevent GitHub’s final upload.
 
-The workflow requests only read access to repository contents, disables persisted checkout credentials, and uses public downloads. Third-party products run with an explicit environment allowlist. The mac-cua checkout verifies its Git commit, source tree and SHA-256 of the frozen lockfile. The official Peekaboo universal archive is checked against its release digest. The workflow also pins action commits, Node 22.16.0, uv 0.9.10 and Python 3.13.9 for mac-cua.
+A dedicated step saves published release metadata to `published-releases.json` using the job’s read-only GitHub token. The benchmark reads that file to choose the baseline. Checkout disables persisted credentials. Third-party products run with an explicit environment allowlist. The mac-cua checkout verifies its Git commit, source tree and SHA-256 of the frozen lockfile. The official Peekaboo universal archive is checked against its release digest. The workflow also pins action commits, Node 22.16.0, uv 0.9.10 and Python 3.13.9 for mac-cua.
 
 ## Pinned implementations
 
@@ -56,6 +56,10 @@ cd benchmarks/macos
 ./build-fixture.sh "$PWD/build"
 python3 -m unittest -v test_benchmark.py test_hosted.py
 BENCH_RUN="$(mktemp -d)"
+mkdir -p "$BENCH_RUN/evidence"
+gh api --paginate --slurp 'repos/TheGuyWithoutH/mac-computer-use/releases?per_page=100' \
+  | jq '[.[][] | select(.draft == false and .prerelease == false and .published_at != null) | {tag_name,draft,prerelease,published_at}]' \
+  > "$BENCH_RUN/evidence/published-releases.json"
 python3 hosted.py --mode preflight --workspace ../.. \
   --fixture "$PWD/build/MacUseBenchProbe.app" --work "$BENCH_RUN/products" --report "$BENCH_RUN/evidence"
 ```

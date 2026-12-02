@@ -13,7 +13,6 @@ import subprocess
 import sys
 import time
 import traceback
-import urllib.request
 
 import benchmark
 
@@ -84,22 +83,7 @@ def previous_tag(tags, releases):
     raise ValueError("No published stable release tag in candidate parent's ancestry")
 
 
-def published_releases():
-    releases = []
-    # Public, unauthenticated GitHub release metadata. Bound this setup step.
-    for page in range(1, 6):
-        url = f"https://api.github.com/repos/TheGuyWithoutH/mac-computer-use/releases?per_page=100&page={page}"
-        req = urllib.request.Request(url, headers={"User-Agent": "mac-use-hosted-benchmark",
-                                                  "Accept": "application/vnd.github+json"})
-        with urllib.request.urlopen(req, timeout=12) as response:
-            batch = json.load(response)
-        releases.extend(batch)
-        if len(batch) < 100:
-            break
-    return releases
-
-
-def prepare(product, info, workspace, work, env, log):
+def prepare(product, info, workspace, work, env, log, releases_file):
     dest = work / product
     revision = os.environ.get("CANDIDATE_SHA", "")
     if product.startswith("mac-use-"):
@@ -117,7 +101,9 @@ def prepare(product, info, workspace, work, env, log):
             info["releaseBase"] = base
             tags = command(["git", "tag", "--merged", base, "--sort=-version:refname"],
                            workspace, env, log, capture=True).splitlines()
-            tag = previous_tag(tags, published_releases())
+            if not releases_file.is_file():
+                raise ValueError("Published release metadata is missing. Check the release metadata step.")
+            tag = previous_tag(tags, json.loads(releases_file.read_text()))
             revision = command(["git", "rev-parse", tag+"^{commit}"], workspace, env, log, capture=True)
             info["releaseTag"] = tag
         info["revision"] = revision
@@ -228,7 +214,7 @@ def main(args):
             started = time.monotonic()
             with (args.report / f"setup-{product}.log").open("w") as log:
                 try:
-                    spec = prepare(product, info, args.workspace, args.work, env, log)
+                    spec = prepare(product, info, args.workspace, args.work, env, log, args.report/"published-releases.json")
                     ready.append(spec)
                     info["status"] = "ready"
                 except Exception as exc:

@@ -48,6 +48,19 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Record published releases for the baseline
+        id: releases
+        shell: bash
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            | jq '[.[][] | select(.draft == false and .prerelease == false and .published_at != null) | {tag_name,draft,prerelease,published_at}]' \
+            > "$RUNNER_TEMP/mac-use-releases.json"
+          mv "$RUNNER_TEMP/mac-use-releases.json" "$RUNNER_TEMP/mac-use-evidence/published-releases.json"
+
       - name: Set up Node for Mac Use
         id: node
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
@@ -95,14 +108,15 @@ jobs:
         shell: bash
         env:
           CHECKOUT: ${{ steps.checkout.outcome }}
+          RELEASES: ${{ steps.releases.outcome }}
           NODE: ${{ steps.node.outcome }}
           UV: ${{ steps.uv.outcome }}
           FIXTURE: ${{ steps.fixture.outcome }}
           MEASUREMENT: ${{ steps.measurement.outcome }}
         run: |
           mkdir -p "$RUNNER_TEMP/mac-use-evidence"
-          printf 'checkout=%s\nnode=%s\nuv=%s\nfixture=%s\nmeasurement=%s\n' \
-            "$CHECKOUT" "$NODE" "$UV" "$FIXTURE" "$MEASUREMENT" > "$RUNNER_TEMP/mac-use-evidence/steps.txt"
+          printf 'checkout=%s\nreleases=%s\nnode=%s\nuv=%s\nfixture=%s\nmeasurement=%s\n' \
+            "$CHECKOUT" "$RELEASES" "$NODE" "$UV" "$FIXTURE" "$MEASUREMENT" > "$RUNNER_TEMP/mac-use-evidence/steps.txt"
 
       - name: Upload raw samples, summaries and logs
         if: always()

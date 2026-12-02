@@ -48,12 +48,17 @@ class HostedTests(unittest.TestCase):
                         for tag in ("v9.0.0","v0.4.0")]
             env = {"CANDIDATE_SHA":head,"GITHUB_SHA":"0"*40,"DEFAULT_BRANCH":"main","NODE_SETUP":"failure"}
             info = {}
-            with mock.patch.dict(os.environ,env), mock.patch.object(h,"published_releases",return_value=releases), (root/"setup.log").open("w") as log:
+            release_file = root/"published-releases.json"
+            release_file.write_text(json.dumps(releases))
+            with mock.patch.dict(os.environ,env), (root/"setup.log").open("w") as log:
                 with self.assertRaisesRegex(ValueError,"Node setup"):
-                    h.prepare("mac-use-baseline",info,repo,root,h.child_env(root),log)
+                    h.prepare("mac-use-baseline",info,repo,root,h.child_env(root),log,release_file)
+                release_file.unlink()
+                with self.assertRaisesRegex(ValueError,"metadata is missing"):
+                    h.prepare("mac-use-baseline",{},repo,root,h.child_env(root),log,release_file)
                 candidate = {}
                 with self.assertRaisesRegex(ValueError,"Node setup"):
-                    h.prepare("mac-use-candidate",candidate,repo,root,h.child_env(root),log)
+                    h.prepare("mac-use-candidate",candidate,repo,root,h.child_env(root),log,release_file)
             self.assertEqual(info["version"], "0.4.0")
             self.assertEqual(info["revision"], git("rev-parse","v0.4.0"))
             self.assertEqual(candidate["revision"],head)
