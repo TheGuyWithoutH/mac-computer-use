@@ -42,6 +42,7 @@
     "dist/**/*.js",
     "helper/",
     "README.md",
+    "CHANGELOG.md",
     "RESULT_SCHEMA.md",
     "SPECS.md",
     "BACKGROUND.md",

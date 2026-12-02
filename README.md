@@ -6,6 +6,8 @@ The project started by comparing the public behavior of Codex Computer Use with 
 
 ![Mac Use inspecting a macOS app](https://raw.githubusercontent.com/TheGuyWithoutH/mac-computer-use/main/docs/mac-computer-use-picture.png)
 
+[Release history](./CHANGELOG.md)
+
 ## Quickstart
 
 You need macOS 14 or later, Node.js 20 or later, and the Xcode Command Line Tools. The unsigned npm package builds its Swift helpers locally on first use. Run `xcode-select --install` if `xcrun --find swiftc` cannot locate the Swift compiler.
