@@ -1385,9 +1385,7 @@ func captureStageThumbnail(_ entry: WindowEntry, displays: [CGRect], backgroundO
 func readWindowCapture(app: NSRunningApplication?, entry: WindowEntry, backgroundOnly: Bool, exactWindow: AXUIElement? = nil) -> WindowCapture {
   let displays = quartzDisplayFrames()
   guard let display = stageManagerDisplay(for: entry.bounds, displays: displays) else {
-    var warning: String?
-    let image = captureWindowScreenshot(entry, backgroundOnly: backgroundOnly) { warning = $0 }
-    return WindowCapture(entry: entry, image: image, warning: warning)
+    return WindowCapture(entry: entry, image: captureWindowScreenshot(entry, backgroundOnly: backgroundOnly), warning: nil)
   }
   return captureStageThumbnail(entry, displays: displays, backgroundOnly: backgroundOnly, readFullSize: {
     guard let app, app.processIdentifier == entry.pid else { return nil }
@@ -2329,9 +2327,7 @@ func getAppStateResult(
     artifacts: screenshot,
     data: nil,
     warnings: (axSnapshot?.warnings ?? ["Accessibility tree extraction is unavailable for this app instance."]) + [
-      sheet != nil ? "This snapshot contains the attached sheet’s Accessibility tree." : capture?.warning ?? (resolvedEntry == nil
-        ? "WindowServer reported no matching on-screen application window for PID \(pid)."
-        : (screenshot == nil ? "Window capture was unavailable. Check Screen Recording with check_permissions and make sure the target window is visible." : nil))
+      sheet != nil ? "This snapshot contains the attached sheet’s Accessibility tree." : capture?.warning ?? (screenshot == nil ? "Window capture was unavailable. Check Screen Recording with check_permissions and make sure the target window is visible." : nil)
     ].compactMap { $0 },
     meta: MetaPayload(observedShape: "state+image", rawText: rawText),
     error: nil
@@ -2345,35 +2341,19 @@ func pngData(from image: CGImage) -> Data? {
 }
 
 // Drain stdout while the child is writing. A normal base64 PNG can exceed the pipe buffer.
-private final class CaptureStderr {
-  var data = Data()
-  let finished = DispatchSemaphore(value: 0)
-
-  func drain(_ handle: FileHandle) {
-    defer { finished.signal() }
-    while let chunk = try? handle.read(upToCount: 4096), !chunk.isEmpty {
-      data.append(chunk.prefix(1024 - data.count))
-    }
-  }
-}
-
-func captureHelperOutput(arguments: [String], onFailure: ((String) -> Void)? = nil) -> String? {
+func captureHelperOutput(arguments: [String]) -> String? {
   let executable = URL(fileURLWithPath: CommandLine.arguments[0])
   let process = Process()
   process.executableURL = executable.deletingLastPathComponent().appendingPathComponent("WindowCaptureHelper")
   process.arguments = arguments
   let pipe = Pipe()
   process.standardOutput = pipe
-  let errors = Pipe()
-  process.standardError = errors
+  process.standardError = FileHandle.nullDevice
   do {
     try process.run()
   } catch {
-    onFailure?("The capture helper could not start.")
     return nil
   }
-  let diagnostics = CaptureStderr()
-  DispatchQueue.global().async { diagnostics.drain(errors.fileHandleForReading) }
 
   let timeout = DispatchWorkItem {
     if process.isRunning { process.terminate() }
@@ -2382,151 +2362,22 @@ func captureHelperOutput(arguments: [String], onFailure: ((String) -> Void)? = n
   defer { timeout.cancel() }
   let data = pipe.fileHandleForReading.readDataToEndOfFile()
   process.waitUntilExit()
-  diagnostics.finished.wait()
-  guard process.terminationStatus == 0 else {
-    // Only expose the helper's own diagnostics, never arbitrary framework output.
-    let reason = String(decoding: diagnostics.data, as: UTF8.self).split(separator: "\n").last {
-      $0.hasPrefix("screen capture ") || $0 == "Screen Recording permission is missing" || $0 == "Unable to prohibit capture helper activation"
-    }
-    onFailure?("Capture helper \(process.terminationReason == .uncaughtSignal ? "signal" : "exit") \(process.terminationStatus). \(reason ?? "No capture diagnostic.")")
-    return nil
-  }
+  guard process.terminationStatus == 0 else { return nil }
   return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
 }
 
-// One bounded request at a time. The child inherits only its end of the socket,
-// so EOF also tears it down when the parent exits without running cleanup code.
-final class CaptureWorker {
-  let executable: URL
-  let timeout: TimeInterval
-  private let lock = NSLock()
-  private var process: Process?
-  private var socket: FileHandle?
-
-  init(executable: URL, timeout: TimeInterval = 3) {
-    self.executable = executable
-    self.timeout = timeout
+func captureWindowScreenshot(_ entry: WindowEntry, verifying size: CGSize? = nil, backgroundOnly: Bool = false) -> ArtifactsPayload? {
+  var arguments = [
+    "--pid", String(entry.pid),
+    "--window-id", String(entry.windowID),
+    "--title", entry.title ?? "",
+  ]
+  if backgroundOnly { arguments.append("--background-only") }
+  if let size {
+    arguments += ["--verify-size", String(Double(size.width)), String(Double(size.height))]
   }
-  private func discard() {
-    if let child = process, child.isRunning { kill(child.processIdentifier, SIGKILL) }
-    try? socket?.close()
-    process = nil
-    socket = nil
-  }
-  deinit { discard() }
-
-  private func connection() -> Int32? {
-    if let child = process, child.isRunning, let socket { return socket.fileDescriptor }
-    discard()
-    var fds = [Int32](repeating: -1, count: 2)
-    guard socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0 else { return nil }
-    let owner = FileHandle(fileDescriptor: fds[0], closeOnDealloc: true)
-    let worker = FileHandle(fileDescriptor: fds[1], closeOnDealloc: true)
-    defer { try? worker.close() }
-    var on: Int32 = 1
-    guard fds.allSatisfy({ fcntl($0, F_SETFD, FD_CLOEXEC) != -1 }),
-      setsockopt(fds[0], SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size)) == 0 else { return nil }
-    let child = Process()
-    child.executableURL = executable
-    child.arguments = ["--session"]
-    child.standardInput = worker
-    child.standardOutput = worker
-    child.standardError = FileHandle.nullDevice
-    do { try child.run() } catch { return nil }
-    process = child
-    socket = owner
-    return owner.fileDescriptor
-  }
-
-  private func readExactly(_ count: Int, fd: Int32, deadline: TimeInterval) -> Data? {
-    var result = Data()
-    var buffer = [UInt8](repeating: 0, count: min(count, 64 * 1024))
-    while result.count < count {
-      let remaining = deadline - ProcessInfo.processInfo.systemUptime
-      guard remaining > 0 else { return nil }
-      var interest = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-      let ready = poll(&interest, 1, Int32(ceil(1000 * remaining)))
-      if ready < 0 && errno == EINTR { continue }
-      guard ready > 0 else { return nil }
-      let n = recv(fd, &buffer, min(buffer.count, count - result.count), MSG_DONTWAIT)
-      if n < 0 && (errno == EINTR || errno == EAGAIN) { continue }
-      guard n > 0 else { return nil }
-      result.append(contentsOf: buffer.prefix(n))
-    }
-    return result
-  }
-
-  func capture(_ entry: WindowEntry, verifying size: CGSize?, backgroundOnly: Bool) -> Data? {
-    let expected = size ?? entry.bounds.size
-    guard entry.pid > 0, entry.windowID > 0, expected.width.isFinite, expected.height.isFinite,
-      expected.width > 0, expected.height > 0, expected.width <= 32768, expected.height <= 32768,
-      expected.width * expected.height <= 64 * 1024 * 1024 else { return nil }
-    guard lock.try() else { return nil }
-    defer { lock.unlock() }
-    let id = UUID().uuidString
-    let rect = entry.bounds
-    var ticket: [String: Any] = ["id": id, "pid": entry.pid, "windowID": entry.windowID,
-      "bounds": [rect.origin.x, rect.origin.y, rect.width, rect.height], "backgroundOnly": backgroundOnly]
-    if let size { ticket["verifiedSize"] = [size.width, size.height] }
-    guard var request = try? JSONSerialization.data(withJSONObject: ticket), request.count < 1023 else { return nil }
-    request.append(10)
-    let deadline = ProcessInfo.processInfo.systemUptime + timeout
-    guard let fd = connection() else { return nil }
-    var valid = false
-    defer { if !valid { discard() } }
-    let sent = request.withUnsafeBytes { send(fd, $0.baseAddress, $0.count, MSG_DONTWAIT) }
-    // UUID + PID + window ID form the prefix. The final field is the 10-digit PNG byte count and LF.
-    let prefix = id + String(format: " %010u %010u ", UInt32(entry.pid), entry.windowID)
-    let lengthStart = prefix.utf8.count
-    let lengthEnd = lengthStart + 10
-    guard sent == request.count, let header = readExactly(lengthEnd + 1, fd: fd, deadline: deadline),
-      header.starts(with: prefix.utf8), header.last == 10,
-      let count = Int(String(decoding: header[lengthStart..<lengthEnd], as: UTF8.self)), (45...128 * 1024 * 1024).contains(count),
-      let png = readExactly(count, fd: fd, deadline: deadline), capturePNGMatches(png, expected: expected) else { return nil }
-    valid = true
-    return png
-  }
-}
-
-let windowCaptureWorker = CaptureWorker(executable: URL(fileURLWithPath: CommandLine.arguments[0])
-  .deletingLastPathComponent().appendingPathComponent("WindowCaptureHelper"))
-
-func capturePNGDimensions(_ png: Data) -> CGSize? {
-  guard (45...128 * 1024 * 1024).contains(png.count),
-    png.starts(with: [137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82]),
-    png.suffix(12).elementsEqual([0,0,0,0,73,69,78,68,174,66,96,130]) else { return nil }
-  let width = png[16..<20].reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
-  let height = png[20..<24].reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
-  return width > 0 && height > 0 ? CGSize(width: Int(width), height: Int(height)) : nil
-}
-
-func capturePNGMatches(_ png: Data, expected: CGSize) -> Bool {
-  guard let size = capturePNGDimensions(png) else { return false }
-  return abs(size.width - expected.width) <= 1 && abs(size.height - expected.height) <= 1
-}
-
-func captureWindowScreenshot(_ entry: WindowEntry, verifying size: CGSize? = nil, backgroundOnly: Bool = false,
-                            onFailure: (String) -> Void = { _ in }) -> ArtifactsPayload? {
-  if backgroundOnly {
-    // The one-shot helper checks the Screen Recording grant before initializing nonactivating AppKit.
-    var arguments = ["--pid", String(entry.pid), "--window-id", String(entry.windowID), "--background-only"]
-    if let size { arguments += ["--verify-size", String(Double(size.width)), String(Double(size.height))] }
-    var reason: String?
-    let target = "PID \(entry.pid) window \(entry.windowID) at \(entry.bounds)"
-    guard let base64 = captureHelperOutput(arguments: arguments, onFailure: { reason = $0 }) else {
-      onFailure("Could not capture \(target). \(reason ?? "No response.")")
-      return nil
-    }
-    let png = Data(base64Encoded: base64)
-    guard let png, capturePNGMatches(png, expected: size ?? entry.bounds.size) else {
-      let raster = png.flatMap(capturePNGDimensions).map { "\($0.width)×\($0.height)" } ?? "invalid"
-      onFailure("Could not capture \(target). Helper exited 0. PNG dimensions \(raster), expected \(size ?? entry.bounds.size).")
-      return nil
-    }
-    return ArtifactsPayload(screenshotMimeType: "image/png", screenshotBase64: base64)
-  }
-  guard let png = windowCaptureWorker.capture(entry, verifying: size, backgroundOnly: false) else { return nil }
-  return ArtifactsPayload(screenshotMimeType: "image/png", screenshotBase64: png.base64EncodedString())
+  guard let base64 = captureHelperOutput(arguments: arguments), !base64.isEmpty else { return nil }
+  return ArtifactsPayload(screenshotMimeType: "image/png", screenshotBase64: base64)
 }
 
 func mouseButton(from rawValue: String?) -> CGMouseButton {
