@@ -120,7 +120,13 @@ final class Document: NSObject {
   }
   @objc func increment() { presses += 1 }
   @objc func openFile() {
-    guard panel == nil else { return }
+    guard openRequests == completions else { return }
+    openRequests += 1
+    result = [:]
+    // Let the button's Accessibility action return before AppKit starts its remote picker service.
+    DispatchQueue.main.async { self.presentPicker() }
+  }
+  private func presentPicker() {
     let picker = NSOpenPanel()
     picker.allowsMultipleSelection = false
     picker.canChooseDirectories = false
@@ -131,8 +137,6 @@ final class Document: NSObject {
     picker.directoryURL = directory
     picker.message = "Choose a fixture text file for document " + id
     panel = picker
-    result = [:]
-    openRequests += 1
     picker.beginSheetModal(for: window) { [weak self] response in
       guard let self else { return }
       var outcome: [String: Any] = ["document": id, "response": response == .OK ? "ok" : "cancel", "rawResponse": response.rawValue]

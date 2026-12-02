@@ -8,6 +8,11 @@ test("exact AX/CG window matching rejects ambiguous siblings, stale refs and mal
 }, async () => {
   const helper = await readFile(new URL("../helper/ComputerUseNativeHelper.swift", import.meta.url), "utf8");
   const fixture = String.raw`
+let unacknowledged = windowActionFailure(.cannotComplete, backgroundOnly: false)!
+let uncertain = makeErrorResult(toolName: "click", code: unacknowledged.code, message: unacknowledged.message)
+precondition(!uncertain.ok && uncertain.error?.code == "accessibility_error" && uncertain.error?.retryable == false)
+precondition(unacknowledged.message.contains("-25204") && unacknowledged.message.contains("get_app_state"))
+precondition(windowActionFailure(.success, backgroundOnly: false) == nil)
 let fileActions = ["AXOpen", "AXConfirm", "AXShowMenu"]
 precondition(scopedActionName("Open", advertised: fileActions) == "AXOpen")
 precondition(scopedActionName("AXOpen", advertised: fileActions) == "AXOpen")
@@ -38,6 +43,44 @@ precondition(sheetChildOrder(parent: "AXSheet", childRoles: sheetRoles) == [1, 3
 precondition(sheetChildOrder(parent: "AXSplitGroup", childRoles: ["AXScrollArea", "AXSplitter", "AXSplitGroup"]) == [2, 0, 1])
 precondition(sheetChildOrder(parent: "AXBrowser", childRoles: ["AXScrollArea", "AXScrollArea", "AXScrollArea"]) == [2, 1, 0])
 precondition(sheetChildOrder(parent: "AXWindow", childRoles: sheetRoles) == Array(sheetRoles.indices))
+// macOS 26 wrapped all directory columns in one scroll area. The confirmation
+// controls were siblings of the browser branch inside a common split group.
+struct TestNode {
+  let role: String
+  let name: String
+  let children: [TestNode]
+  init(_ role: String, _ name: String = "", _ children: [TestNode] = []) {
+    self.role = role; self.name = name; self.children = children
+  }
+}
+let oldFiles = (0..<120).map { number in
+  TestNode("AXGroup", "", (0..<4).map { TestNode("AXTextField", "ancestor-\(number)-\($0)") })
+}
+let ancestorColumn = TestNode("AXScrollArea", "", [TestNode("AXList", "", oldFiles)])
+let currentColumn = TestNode("AXScrollArea", "", [TestNode("AXList", "", [
+  TestNode("AXGroup", "", [TestNode("AXTextField", "beta.txt")])])])
+let wrapper = TestNode("AXScrollArea", "", [ancestorColumn, currentColumn])
+let browserBranch = TestNode("AXSplitGroup", "", [TestNode("AXBrowser", "", [wrapper])])
+let controls = TestNode("AXSplitGroup", "", [browserBranch, TestNode("AXButton", "Cancel"), TestNode("AXButton", "Open")])
+let testSheet = TestNode("AXSheet", "", [controls])
+func sample(_ sheetPolicy: Bool) -> [String] {
+  var names: [String] = []
+  typealias Visit = (node: TestNode, inBrowser: Bool)
+  let first: Visit = (testSheet, false)
+  traverseAXTree(root: first, shallowDepth: sheetPolicy ? 3 : nil, isFull: { names.count >= 400 }) { visit in
+    let node = visit.node
+    names.append(node.name)
+    let inBrowser = visit.inBrowser || node.role == "AXBrowser"
+    let children = sheetPolicy ? orderedSheetChildren(parent: node.role, inColumnBrowser: inBrowser, children: node.children) { $0.role } : node.children
+    return children.map { ($0, inBrowser) }
+  }
+  return names
+}
+let scopedTree = sample(true), documentTree = sample(false)
+precondition(scopedTree.count == 400 && scopedTree.contains("beta.txt") && scopedTree.prefix(10).contains("Open"))
+precondition(scopedTree == sample(true)) // identical element IDs for observation and follow-up action
+precondition(!documentTree.contains("beta.txt") && !documentTree.contains("Open"))
+
 let b = BoundsPayload(x: 100, y: 120, width: 400, height: 300)
 func window(_ id: CGWindowID, _ title: String?, dx: CGFloat = 0) -> WindowEntry {
   WindowEntry(pid: 12, windowID: id, ownerName: "Fixture", title: title,

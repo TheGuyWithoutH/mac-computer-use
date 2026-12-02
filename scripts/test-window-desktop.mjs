@@ -48,6 +48,15 @@ export async function testWindowDesktop({ root, tmp, baseId, launch, until, stat
     assert.equal(response.isError, true, name + " did not refuse " + code);
     assert.equal(response.structuredContent?.error?.code, code, JSON.stringify(response.structuredContent?.error));
   }
+  // Only use for actions whose exact effect the fixture independently verifies. Never replay a timed-out action.
+  function receiptStatus(response, action) {
+    const result = response.structuredContent;
+    if (result?.ok && !response.isError) return "acknowledged";
+    const error = result?.error;
+    if (response.isError && result?.ok === false && error?.code === "accessibility_error" &&
+        error.retryable === false && /Accessibility error -25204\b/.test(error.message)) return "unacknowledged (AX -25204)";
+    assert.fail(action + " " + JSON.stringify(error ?? response.content[0]?.text));
+  }
   async function observe(args) {
     const result = await ok("get_app_state", args);
     assert.equal(result.snapshot?.windowId, args.window_id, "Snapshot identified a different document");
@@ -95,6 +104,17 @@ export async function testWindowDesktop({ root, tmp, baseId, launch, until, stat
     assert.equal(state.documents.A.openRequests, 0);
     assert.equal(state.documents.B.presses, 1, "Modal-blocked click reached the document");
   }
+  async function presentPicker(window, count) {
+    const response = await call("click", { ...window, element_index: "sharedOpenFile" });
+    const receipt = receiptStatus(response, "Open-file button");
+    const state = await until(oracle, s => s.documents.B.openRequests === count && s.documents.B.sheetCount === 1,
+      "B did not attach its requested NSOpenPanel, button " + receipt);
+    assert.equal(state.documents.A.openRequests, 0);
+    assert.equal(state.documents.B.completions, count - 1);
+    const modal = await observeUntil(window, s => s.sheets?.length === 1, "Could not discover B's attached picker");
+    console.log("Open-file press " + receipt + ". The fixture and MCP both observed B's attached sheet " + count + ".");
+    return { ...window, sheet_ref: modal.sheets[0].ref };
+  }
   let connected = false;
   try {
     await client.connect(transport);
@@ -117,11 +137,7 @@ export async function testWindowDesktop({ root, tmp, baseId, launch, until, stat
     await assertDocument(edited.documents.B, "B");
     console.log("Same-title windows returned distinct AX and PNG markers; only B received the write and button press.");
 
-    await ok("click", { ...b, element_index: "sharedOpenFile" });
-    await until(oracle, s => s.documents.B.panelRequested && s.documents.B.openRequests === 1,
-      "B did not request its actual NSOpenPanel");
-    const modal = await observeUntil(b, s => s.sheets?.length === 1, "Could not discover B's attached picker");
-    const sheet = { ...b, sheet_ref: modal.sheets[0].ref };
+    const sheet = await presentPicker(b, 1);
     assert.ok(typeof sheet.sheet_ref === "string" && sheet.sheet_ref.length > 0);
     const a = { window_id: A.windowID };
     assert.equal((await observe(a)).snapshot.sheets?.length ?? 0, 0, "B's sheet was attributed to A");
@@ -132,8 +148,8 @@ export async function testWindowDesktop({ root, tmp, baseId, launch, until, stat
     assert.ok(!picker.elements.some(e => e.id === "sharedButton" || e.id === "sharedText"), "Sheet tree exposed underlying document controls");
     const beta = fileControl(picker.elements);
     assert.ok(beta.actions?.includes("AXOpen"), "The filename did not advertise AXOpen");
-    await ok("perform_secondary_action", { ...sheet, element_index: beta.index, action: "AXOpen" });
-    let confirmed = false;
+    const opened = receiptStatus(await call("perform_secondary_action", { ...sheet, element_index: beta.index, action: "AXOpen" }), "beta AXOpen");
+    let confirmation;
     const deadline = Date.now() + 8000;
     while (Date.now() < deadline && (await oracle()).documents.B.completions === 0) {
       const response = await call("get_app_state", sheet);
@@ -141,18 +157,16 @@ export async function testWindowDesktop({ root, tmp, baseId, launch, until, stat
       assert.ok(response.structuredContent?.ok, JSON.stringify(response.structuredContent?.error));
       const button = openButton(response.structuredContent.snapshot.elements);
       if (button?.enabled === true) {
-        await ok("click", { ...sheet, element_index: button.index });
-        confirmed = true;
+        confirmation = receiptStatus(await call("click", { ...sheet, element_index: button.index }), "Confirm beta");
         break;
       }
       await wait(150);
     }
     await assertOpened("beta", 1);
-    console.log("B's real NSOpenPanel delivered beta.txt and its exact bytes via " + (confirmed ? "AXOpen then confirmation." : "AXOpen alone."));
+    console.log("B's real NSOpenPanel delivered beta.txt and its exact bytes. AXOpen was " + opened +
+      (confirmation ? ", followed by confirmation " + confirmation + "." : ", and the panel completed directly."));
     await refused("get_app_state", sheet, "stale_sheet");
-    await ok("click", { ...b, element_index: "sharedOpenFile" });
-    const reopened = await observeUntil(b, s => s.sheets?.length === 1, "B's second picker did not appear");
-    const nextSheet = { ...b, sheet_ref: reopened.sheets[0].ref };
+    const nextSheet = await presentPicker(b, 2);
     assert.notEqual(nextSheet.sheet_ref, sheet.sheet_ref);
     await refused("click", { ...sheet, element_index: openButton(picker.elements).index }, "stale_sheet");
     const cancel = s => s.elements.find(e => e.role === "AXButton" && [e.title, e.description].includes("Cancel"));

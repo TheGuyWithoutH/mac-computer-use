@@ -1669,8 +1669,14 @@ func shouldPresentElement(_ element: AXUIElement) -> Bool {
 // Column view exposes every folder on the path as an AXScrollArea, starting at
 // the disk root. Visit the current directory and the sheet's own controls while
 // the bounded snapshot still has room. Index lookup uses this same ordering.
-func orderedSheetChildren<Element>(parent: String?, children: [Element], role: (Element) -> String?) -> [Element] {
-  if parent == kAXBrowserRole as String { return Array(children.reversed()) }
+func orderedSheetChildren<Element>(parent: String?, inColumnBrowser: Bool = false,
+                                   children: [Element], role: (Element) -> String?) -> [Element] {
+  if parent == kAXBrowserRole as String || (inColumnBrowser && parent == kAXScrollAreaRole as String) {
+    // macOS can put the column scroll areas directly on AXBrowser or inside
+    // one wrapping scroll area. The last column contains the current directory.
+    let columns = children.map { (element: $0, isColumn: role($0) == kAXScrollAreaRole as String) }
+    return columns.reversed().filter(\.isColumn).map(\.element) + columns.filter { !$0.isColumn }.map(\.element)
+  }
   let first: (String?) -> Bool
   switch parent {
   case "AXSheet":
@@ -1683,13 +1689,35 @@ func orderedSheetChildren<Element>(parent: String?, children: [Element], role: (
   return ranked.filter(\.first).map(\.element) + ranked.filter { !$0.first }.map(\.element)
 }
 
-func sheetChildren(of element: AXUIElement) -> [AXUIElement] {
-  let role = axString(element, kAXRoleAttribute as String)
+func sheetChildren(of element: AXUIElement, role: String?, inColumnBrowser: Bool) -> [AXUIElement] {
   if role == kAXListRole as String || role == kAXOutlineRole as String || role == kAXTableRole as String {
     let visible = axElementArray(element, kAXVisibleChildrenAttribute as String)
     if !visible.isEmpty { return visible }
   }
-  return orderedSheetChildren(parent: role, children: axChildren(element)) { axString($0, kAXRoleAttribute as String) }
+  return orderedSheetChildren(parent: role, inColumnBrowser: inColumnBrowser, children: axChildren(element)) { axString($0, kAXRoleAttribute as String) }
+}
+
+// A sheet can nest its confirmation buttons beside an arbitrarily large file
+// browser. Visit its shallow controls before traversing any deep subtree.
+func traverseAXTree<Node>(root: Node, shallowDepth: Int?, isFull: () -> Bool, visit: (Node) -> [Node]) {
+  var deferred: [Node] = []
+  func walk(_ node: Node, depth: Int, shallow: Bool) {
+    guard !isFull() else { return }
+    let children = visit(node)
+    if shallow && depth == shallowDepth {
+      deferred.append(contentsOf: children)
+    } else {
+      for child in children {
+        if isFull() { break }
+        walk(child, depth: depth + 1, shallow: shallow)
+      }
+    }
+  }
+  walk(root, depth: 0, shallow: shallowDepth != nil)
+  for child in deferred {
+    if isFull() { break }
+    walk(child, depth: 0, shallow: false)
+  }
 }
 
 func walkPresentedAXTree(
@@ -1702,39 +1730,30 @@ func walkPresentedAXTree(
   var nextIndex = 0
   var usedIDs: [String: Int] = [:]
   var warnings: [String] = []
-  var ancestors: [AXUIElement] = []
   let isSheet = axString(root, kAXRoleAttribute as String) == kAXSheetRole as String
+  typealias Node = (element: AXUIElement, ancestors: [AXUIElement], presentedDepth: Int, inColumnBrowser: Bool)
+  let first: Node = (root, [], 0, false)
 
-  func walk(_ element: AXUIElement, depth: Int, presentedDepth: Int) {
-    if nextIndex >= maxPresentedElements || depth > maxDepth {
-      return
-    }
-
-    let children = isSheet ? sheetChildren(of: element) : axChildren(element)
-    if children.count > maxChildrenPerNode {
-      warnings.append("Accessibility tree truncated for large child lists.")
-    }
-
+  traverseAXTree(root: first, shallowDepth: isSheet ? 3 : nil, isFull: { nextIndex >= maxPresentedElements }) { node in
+    let element = node.element
     let present = shouldPresentElement(element)
-    let currentDepth = present ? presentedDepth : max(presentedDepth - 1, 0)
+    let currentDepth = present ? node.presentedDepth : max(node.presentedDepth - 1, 0)
     if present {
       let index = "\(nextIndex)"
       nextIndex += 1
       let semanticID = nextSemanticID(for: element, usedIDs: &usedIDs)
-      visitor(element, index, semanticID, currentDepth, ancestors)
+      visitor(element, index, semanticID, currentDepth, node.ancestors)
     }
-
-    ancestors.append(element)
-    defer { ancestors.removeLast() }
-    for child in children.prefix(maxChildrenPerNode) {
-      walk(child, depth: depth + 1, presentedDepth: currentDepth + 1)
-      if nextIndex >= maxPresentedElements {
-        return
-      }
+    guard node.ancestors.count < maxDepth, nextIndex < maxPresentedElements else { return [] }
+    let role = isSheet ? axString(element, kAXRoleAttribute as String) : nil
+    let inBrowser = node.inColumnBrowser || role == kAXBrowserRole as String
+    let children = isSheet ? sheetChildren(of: element, role: role, inColumnBrowser: inBrowser) : axChildren(element)
+    if children.count > maxChildrenPerNode {
+      warnings.append("Accessibility tree truncated for large child lists.")
     }
+    let ancestors = node.ancestors + [element]
+    return children.prefix(maxChildrenPerNode).map { ($0, ancestors, currentDepth + 1, inBrowser) }
   }
-
-  walk(root, depth: 0, presentedDepth: 0)
   if nextIndex >= maxPresentedElements {
     warnings.append("Accessibility tree reached its limit of \(maxPresentedElements) presented elements.")
   }
@@ -3205,6 +3224,17 @@ func clickWindowElement(_ path: [AXUIElement], inSheet: Bool) throws -> AXError 
   return AXUIElementPerformAction(element, action as CFString)
 }
 
+func windowActionFailure(_ status: AXError, backgroundOnly: Bool) -> WindowTargetError? {
+  if status == .success { return nil }
+  if status == .cannotComplete {
+    return WindowTargetError("accessibility_error",
+      "The app did not acknowledge the action (Accessibility error \(status.rawValue)). It may already have taken effect. Inspect the same window_id with get_app_state before deciding whether another action is needed.")
+  }
+  let unsupported = status == .attributeUnsupported || status == .actionUnsupported || status == .notImplemented
+  return WindowTargetError(unsupported ? (backgroundOnly ? "requires_foreground" : "unsupported_action") : "accessibility_error",
+    "The addressed operation returned Accessibility error \(status.rawValue). Inspect the window before retrying.")
+}
+
 func applyWindowAction(_ request: Request, target: ExactWindowTarget, backgroundOnly: Bool) throws -> ResultPayload {
   let tool = request.method
   guard target.sheet != nil || target.attachments.isEmpty else {
@@ -3261,11 +3291,7 @@ func applyWindowAction(_ request: Request, target: ExactWindowTarget, background
   default: throw WindowTargetError("unsupported_action", "This operation cannot verify a window-specific recipient.")
   }
   attempted = true
-  guard status == .success else {
-    let unsupported = status == .attributeUnsupported || status == .actionUnsupported || status == .notImplemented
-    throw WindowTargetError(unsupported ? (backgroundOnly ? "requires_foreground" : "unsupported_action") : "accessibility_error",
-      "The addressed operation returned Accessibility error \(status.rawValue). Inspect the window before retrying.")
-  }
+  if let failure = windowActionFailure(status, backgroundOnly: backgroundOnly) { throw failure }
   RunLoop.current.run(until: Date(timeIntervalSinceNow: Double(actionSettleDelayMicros) / 1_000_000))
   do {
     var result = try target.refreshed().snapshot()
