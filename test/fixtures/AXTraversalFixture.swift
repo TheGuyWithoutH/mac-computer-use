@@ -172,6 +172,15 @@ chain(sheet, [split,side,accept]); chain(side, [cancel]); chain(split,[browser])
 chain(columnWrapper, columns)
 chain(columns.last!, [fileList]); chain(fileList, files)
 fixtureNodes[ObjectIdentifier(fileList)]!.children[kAXVisibleChildrenAttribute] = [files.last!]
+let previousList = makeNode("previous", kAXListRole)
+let oldItems = (0..<150).map { makeNode("old\($0)", kAXRowRole, [kAXTitleAttribute: "Old\($0)" as NSString]) }
+let previousBar = makeNode("previousBar", kAXScrollBarRole, [kAXTitleAttribute: "PreviousScrollbar" as NSString])
+chain(columns[138], [previousList, previousBar])
+chain(previousList, oldItems)
+fixtureNodes[ObjectIdentifier(previousList)]!.children[kAXSelectedRowsAttribute] = [oldItems[134]]
+fixtureNodes[ObjectIdentifier(previousList)]!.children[kAXVisibleChildrenAttribute] = Array(oldItems.prefix(60))
+counts = [:]
+maxChunk = 0
 let filePanel = buildAXSnapshot(root: sheet)
 let sheetIDs = filePanel.elements.map(\.id)
 precondition(sheetIDs.firstIndex(of: "Cancel")! < sheetIDs.firstIndex(of: "File124")!)
@@ -179,6 +188,13 @@ precondition(sheetIDs.firstIndex(of: "Open")! < sheetIDs.firstIndex(of: "File124
 precondition(sheetIDs.firstIndex(of: "Folder139")! < sheetIDs.firstIndex(of: "Folder138")!)
 precondition(filePanel.warnings.contains { $0.contains("truncated") })
 precondition(fixturePath(sheet,"File124") == ["sheet","splitgroup","browser","wrapper","folder139","filelist","file124"])
+
+precondition(sheetIDs.contains("Old134") && sheetIDs.contains("PreviousScrollbar") && !sheetIDs.contains("Old0"))
+precondition(filePanel.warnings.contains { $0.contains("selected path items") })
+let selected = filePanel.elements.first { $0.id == "Old134" }!
+precondition(fixturePath(sheet, selected.index) == fixturePath(sheet, "Old134"))
+precondition(fixturePath(sheet, "Old134").last == "old134")
+precondition(maxChunk <= 121 && counts["fullArrays"] == nil)
 
 unreadableLabel = "dupe2"
 let interrupted = buildAXSnapshot(root: root)
