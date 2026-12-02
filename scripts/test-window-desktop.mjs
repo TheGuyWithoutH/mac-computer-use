@@ -6,9 +6,12 @@ import { pathToFileURL } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
-function fileControl(elements) {
+function fileControl(elements, name = "beta") {
+  const matches = new RegExp("\\b" + name + "(?:\\.txt)?\\b", "i");
   const candidates = elements.filter(e => [e.title, e.description, e.value].some(v =>
-    typeof v === "string" && /\bbeta(?:\.txt)?\b/i.test(v)));
+    typeof v === "string" && matches.test(v)));
+  const opener = candidates.find(e => e.actions?.includes("AXOpen"));
+  if (opener) return opener;
   // Prefer the actual file row or cell when both it and a label name the file.
   const roles = ["AXRow", "AXCell", "AXListItem", "AXStaticText", "AXTextField", "AXImage"];
   return roles.flatMap(role => candidates.filter(e => e.role === role))[0] ?? candidates[0];
@@ -81,6 +84,17 @@ export async function testWindowDesktop({ root, tmp, baseId, launch, until, stat
     child.stdin.write(command + "\n");
     return until(oracle, s => s.commands === prev + 1, command + " was not acknowledged");
   }
+  async function assertOpened(name, count) {
+    const state = await until(oracle, s => s.documents.B.completions === count && !s.documents.B.panelRequested,
+      "Real NSOpenPanel completion never fired");
+    const result = state.documents.B.result;
+    assert.equal(result.response, "ok");
+    assert.equal(result.document, "B");
+    assert.equal(result.url, pathToFileURL(await realpath(path.join(inputs, name + ".txt"))).href);
+    assert.deepEqual(Buffer.from(result.contentsBase64, "base64"), Buffer.from("Mac Use acceptance: " + name + "\n"));
+    assert.equal(state.documents.A.openRequests, 0);
+    assert.equal(state.documents.B.presses, 1, "Modal-blocked click reached the document");
+  }
   let connected = false;
   try {
     await client.connect(transport);
@@ -116,29 +130,53 @@ export async function testWindowDesktop({ root, tmp, baseId, launch, until, stat
     const picker = await observeUntil(sheet, s => Boolean(fileControl(s.elements)) && Boolean(openButton(s.elements)),
       "Picker did not expose beta.txt and its actual confirmation button through MCP");
     assert.ok(!picker.elements.some(e => e.id === "sharedButton" || e.id === "sharedText"), "Sheet tree exposed underlying document controls");
-    await ok("click", { ...sheet, element_index: fileControl(picker.elements).index });
-    const selected = await observeUntil(sheet, s => { const button = openButton(s.elements); return button && button.enabled !== false; },
-      "The picker did not enable Open after selecting beta.txt");
-    await ok("click", { ...sheet, element_index: openButton(selected.elements).index });
-    const completed = await until(oracle, s => s.documents.B.completions === 1 && !s.documents.B.panelRequested,
-      "Real NSOpenPanel completion never fired");
-    assert.equal(completed.documents.B.result.response, "ok");
-    assert.equal(completed.documents.B.result.document, "B");
-    assert.equal(completed.documents.B.result.url, pathToFileURL(await realpath(path.join(inputs, "beta.txt"))).href);
-    assert.deepEqual(Buffer.from(completed.documents.B.result.contentsBase64, "base64"), Buffer.from("Mac Use acceptance: beta\n"));
-    assert.equal(completed.documents.A.openRequests, 0);
-    assert.equal(completed.documents.B.presses, 1, "Modal-blocked click reached the document");
+    const beta = fileControl(picker.elements);
+    assert.ok(beta.actions?.includes("AXOpen"), "The filename did not advertise AXOpen");
+    await ok("perform_secondary_action", { ...sheet, element_index: beta.index, action: "AXOpen" });
+    let confirmed = false;
+    const deadline = Date.now() + 8000;
+    while (Date.now() < deadline && (await oracle()).documents.B.completions === 0) {
+      const response = await call("get_app_state", sheet);
+      if (response.structuredContent?.error?.code === "stale_sheet") break;
+      assert.ok(response.structuredContent?.ok, JSON.stringify(response.structuredContent?.error));
+      const button = openButton(response.structuredContent.snapshot.elements);
+      if (button?.enabled === true) {
+        await ok("click", { ...sheet, element_index: button.index });
+        confirmed = true;
+        break;
+      }
+      await wait(150);
+    }
+    await assertOpened("beta", 1);
+    console.log("B's real NSOpenPanel delivered beta.txt and its exact bytes via " + (confirmed ? "AXOpen then confirmation." : "AXOpen alone."));
     await refused("get_app_state", sheet, "stale_sheet");
     await ok("click", { ...b, element_index: "sharedOpenFile" });
     const reopened = await observeUntil(b, s => s.sheets?.length === 1, "B's second picker did not appear");
     const nextSheet = { ...b, sheet_ref: reopened.sheets[0].ref };
     assert.notEqual(nextSheet.sheet_ref, sheet.sheet_ref);
-    await refused("click", { ...sheet, element_index: openButton(selected.elements).index }, "stale_sheet");
+    await refused("click", { ...sheet, element_index: openButton(picker.elements).index }, "stale_sheet");
     const cancel = s => s.elements.find(e => e.role === "AXButton" && [e.title, e.description].includes("Cancel"));
-    const secondPicker = await observeUntil(nextSheet, s => Boolean(cancel(s)), "Reopened picker had no Cancel button");
-    await ok("click", { ...nextSheet, element_index: cancel(secondPicker).index });
-    await until(oracle, s => s.documents.B.completions === 2 && s.documents.B.result.response === "cancel", "Second picker remained open");
-    console.log("B's real NSOpenPanel delivered beta.txt with the expected bytes. Its old reference was refused after dismissal and reopening.");
+    const secondPicker = await observeUntil(nextSheet, s => Boolean(fileControl(s.elements, "alpha")) && Boolean(cancel(s)),
+      "Reopened picker did not expose alpha.txt and Cancel");
+    const alpha = fileControl(secondPicker.elements, "alpha");
+    const single = await call("click", { ...nextSheet, element_index: alpha.index });
+    if (single.structuredContent?.ok && !single.isError) {
+      const selected = await observeUntil(nextSheet, s => openButton(s.elements)?.enabled === true, "Single click did not enable Open");
+      assert.equal((await oracle()).documents.B.completions, 1, "Single click opened the file before confirmation");
+      await ok("click", { ...nextSheet, element_index: openButton(selected.elements).index });
+      await assertOpened("alpha", 2);
+      console.log("Single click selected alpha.txt and confirmation returned its exact URL and bytes.");
+    } else {
+      assert.equal(single.structuredContent?.error?.code, "unsupported_action", JSON.stringify(single.structuredContent?.error));
+      const unchanged = (await oracle()).documents.B;
+      assert.equal(unchanged.completions, 1, "Unsupported selection completed the panel");
+      assert.equal(unchanged.panelRequested, true);
+      const current = await observe(nextSheet);
+      await ok("click", { ...nextSheet, element_index: cancel(current.snapshot).index });
+      await until(oracle, s => s.documents.B.completions === 2 && s.documents.B.result.response === "cancel", "Second picker did not cancel");
+      console.log("Single-click selection returned unsupported_action. The panel remained open and delivered Cancel.");
+    }
+    console.log("B's old sheet reference was refused after dismissal and during a fresh presentation.");
 
     await setup("close B");
     await refused("get_app_state", b, "window_not_found");

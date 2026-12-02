@@ -8,6 +8,27 @@ test("exact AX/CG window matching rejects ambiguous siblings, stale refs and mal
 }, async () => {
   const helper = await readFile(new URL("../helper/ComputerUseNativeHelper.swift", import.meta.url), "utf8");
   const fixture = String.raw`
+let fileActions = ["AXOpen", "AXConfirm", "AXShowMenu"]
+precondition(scopedActionName("Open", advertised: fileActions) == "AXOpen")
+precondition(scopedActionName("AXOpen", advertised: fileActions) == "AXOpen")
+precondition(scopedActionName("Press", advertised: ["AXPress"]) == "AXPress")
+precondition(scopedActionName("Open", advertised: ["AXOpen", "AXOPEN"]) == nil)
+precondition(scopedActionName("Delete", advertised: fileActions) == nil)
+for status in [AXError.attributeUnsupported, .actionUnsupported, .notImplemented] {
+  let outcome = try selectionOutcome(status) { fatalError("Unsupported setters need no readback") }
+  precondition(outcome == nil)
+}
+for status in [AXError.cannotComplete, .failure, .invalidUIElement, .illegalArgument] {
+  let outcome = try selectionOutcome(status) { fatalError("An uncertain result must not replay selection") }
+  precondition(outcome == status)
+}
+let success = try selectionOutcome(.success) { true }
+precondition(success == .success)
+do {
+  _ = try selectionOutcome(.success) { false }
+  fatalError("Unverified selection reported success")
+} catch let error as WindowTargetError { precondition(error.code == "accessibility_error") }
+
 // The hosted NSOpenPanel exposed two direct confirmation buttons after an AXSplitGroup.
 func sheetChildOrder(parent: String, childRoles: [String]) -> [Int] {
   orderedSheetChildren(parent: parent, children: Array(childRoles.indices)) { childRoles[$0] }

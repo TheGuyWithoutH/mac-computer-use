@@ -3136,6 +3136,42 @@ func windowsResult(_ app: NSRunningApplication) -> ResultPayload {
     meta: MetaPayload(observedShape: "text", rawText: lines.isEmpty ? "No windows found." : lines.joined(separator: "\n")), error: nil)
 }
 
+func scopedActionName(_ requested: String, advertised: [String]) -> String? {
+  if advertised.contains(requested) { return requested }
+  let standard = axActionName(for: requested)
+  let matches = Set(advertised.filter {
+    $0 == standard || displayActionName($0)?.caseInsensitiveCompare(requested) == .orderedSame
+  })
+  return matches.count == 1 ? matches.first : nil
+}
+
+func selectionOutcome(_ status: AXError, verified: () -> Bool) throws -> AXError? {
+  switch status {
+  case .attributeUnsupported, .actionUnsupported, .notImplemented:
+    return nil
+  case .success:
+    guard verified() else {
+      throw WindowTargetError("accessibility_error", "The app accepted the selection but did not confirm the item as selected. Inspect the sheet before retrying.")
+    }
+    return .success
+  default:
+    return status
+  }
+}
+
+func selectSheetItem(_ item: AXUIElement, on owner: AXUIElement, attribute: String) throws -> AXError? {
+  guard axIsSettable(owner, attribute) else { return nil }
+  let isFlag = attribute == kAXSelectedAttribute as String
+  let value: CFTypeRef = isFlag ? kCFBooleanTrue : [item] as CFArray
+  let status = AXUIElementSetAttributeValue(owner, attribute as CFString, value)
+  return try selectionOutcome(status) {
+    waitForAsyncResult(timeout: 0.35) {
+      if isFlag { return axBool(owner, attribute) == true }
+      return axElementArray(owner, attribute).contains { CFEqual($0, item) }
+    }
+  }
+}
+
 func clickWindowElement(_ path: [AXUIElement], inSheet: Bool) throws -> AXError {
   guard let element = path.last else { throw WindowTargetError("invalid_element", "The selected element was not found.") }
   if inSheet {
@@ -3146,21 +3182,21 @@ func clickWindowElement(_ path: [AXUIElement], inSheet: Bool) throws -> AXError 
       return AXUIElementPerformAction(path[index], action as CFString)
     }
     // Table cells may also claim to be selectable. Prefer the row that represents the file.
-    for role in [kAXRowRole as String, "AXListItem", kAXGroupRole as String, kAXCellRole as String, "AXImage"] {
+    var isListItem = false
+    for role in [kAXRowRole as String, "AXListItem", kAXGroupRole as String, kAXCellRole as String] {
       guard let index = roles.indices.last(where: {
         roles[$0] == role && (role != kAXGroupRole as String || ($0 > 0 && roles[$0 - 1] == kAXListRole as String))
       }) else { continue }
+      isListItem = true
       let item = path[index]
-      if axIsSettable(item, kAXSelectedAttribute as String) {
-        return AXUIElementSetAttributeValue(item, kAXSelectedAttribute as CFString, kCFBooleanTrue)
-      }
-      if role == kAXRowRole as String, let container = path[..<index].last(where: { axIsSettable($0, kAXSelectedRowsAttribute as String) }) {
-        return AXUIElementSetAttributeValue(container, kAXSelectedRowsAttribute as CFString, [item] as CFArray)
-      }
-      if index > 0, axIsSettable(path[index - 1], kAXSelectedChildrenAttribute as String) {
-        return AXUIElementSetAttributeValue(path[index - 1], kAXSelectedChildrenAttribute as CFString, [item] as CFArray)
-      }
-      if let action = primaryAXAction(for: item) { return AXUIElementPerformAction(item, action as CFString) }
+      if let status = try selectSheetItem(item, on: item, attribute: kAXSelectedAttribute as String) { return status }
+      if role == kAXRowRole as String, let container = roles[..<index].lastIndex(where: { $0 == kAXTableRole as String || $0 == kAXOutlineRole as String }),
+        let status = try selectSheetItem(item, on: path[container], attribute: kAXSelectedRowsAttribute as String) { return status }
+      if index > 0, let status = try selectSheetItem(item, on: path[index - 1], attribute: kAXSelectedChildrenAttribute as String) { return status }
+    }
+    if isListItem {
+      throw WindowTargetError("unsupported_action",
+        "The sheet does not support selecting this item directly. Use perform_secondary_action with one of its advertised actions when appropriate.")
     }
   }
   guard let action = primaryAXAction(for: element) else {
@@ -3217,10 +3253,9 @@ func applyWindowAction(_ request: Request, target: ExactWindowTarget, background
     }
     status = AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, value as CFString)
   case "perform_secondary_action":
-    guard case .string(let name)? = request.params["action"], axActions(element).contains(axActionName(for: name)) else {
-      throw WindowTargetError("unsupported_action", "The element does not advertise the requested Accessibility action.")
+    guard case .string(let name)? = request.params["action"], let action = scopedActionName(name, advertised: axActions(element)) else {
+      throw WindowTargetError("unsupported_action", "The element does not uniquely advertise the requested Accessibility action.")
     }
-    let action = axActionName(for: name)
     restore = action != kAXRaiseAction as String
     status = AXUIElementPerformAction(element, action as CFString)
   default: throw WindowTargetError("unsupported_action", "This operation cannot verify a window-specific recipient.")
