@@ -23,6 +23,10 @@ Set `MAC_USE_FOCUS_POLICY=background-only` in the MCP server environment, then r
 - Use `set_value` on a writable Accessibility field in another app to replace its entire value. Mac Use attempts one direct write. A third-party app controls how it responds to that write.
 - Clicks, keyboard input, drags, scrolling, named actions and writes to the foreground app return `requires_foreground` before input. The AppleScript backend declines background-only requests.
 
+### Working in a second window
+
+In the hosted AppKit trial, the fixture created a second document behind the first and restored its frame exactly after moving it. Typing stayed in the foreground editor. An app-only request still selected the original document, so Mac Use declined the second field reference. Bringing the second document forward redirected typing into it. [Desktop test results](https://github.com/TheGuyWithoutH/mac-computer-use/actions/runs/46976584070)
+
 ## Choosing and verifying a target
 
 Use the `id` or `index` returned in the latest snapshot. The helper resolves it against the current AX tree for each action. Digit-only references select a traversal index. Refresh after a window, sheet, or menu changes because indices and generated IDs can move.

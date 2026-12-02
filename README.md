@@ -48,4 +48,4 @@ You should see **391**. The agent can identify Calculator’s buttons from the A
 
 Add `MAC_USE_FOCUS_POLICY=background-only` to the MCP server’s environment and reconnect. The agent can inspect another app and update a writable field. If it needs a click or keystroke, it stops before sending input. For a single request, use `background_only: true`. [Focus behavior by tool](./BACKGROUND.md)
 
-[Changelog](./CHANGELOG.md) · [MCP result format](./RESULT_SCHEMA.md) · [Report an issue](https://github.com/TheGuyWithoutH/mac-computer-use/issues)
+[Tool reference](./docs/tools.md) · [Changelog](./CHANGELOG.md) · [Report an issue](https://github.com/TheGuyWithoutH/mac-computer-use/issues)

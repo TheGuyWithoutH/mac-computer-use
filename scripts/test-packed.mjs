@@ -23,6 +23,10 @@ try {
   await run("npm", ["install", "--prefix", install, "--no-fund", "--no-audit", "--ignore-scripts", tarball], { cwd: emptyCwd });
   const changelog = await readFile(path.join(install, "node_modules", pkg.name, "CHANGELOG.md"), "utf8");
   assert.ok(changelog.includes("## " + pkg.version + " ("), "Installed changelog lacks this version");
+  const readme = await readFile(path.join(install, "node_modules", pkg.name, "README.md"), "utf8");
+  for (const match of readme.matchAll(/\]\((\.\/[^)#]+)(?:#[^)]*)?\)/g)) {
+    await readFile(path.join(install, "node_modules", pkg.name, match[1]));
+  }
   for (const name of Object.keys(pkg.bin)) {
     const command = path.join(install, "node_modules", ".bin", name);
     const { stdout } = await run(command, ["--help"], { cwd: emptyCwd, env });
