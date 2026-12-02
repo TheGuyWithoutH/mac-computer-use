@@ -118,8 +118,58 @@ final class OverlayCursorView: NSView {
   }
 }
 
+struct ObservationCursorMotion {
+  let start: CGPoint
+  let target: CGPoint
+  let travelDuration: TimeInterval
+  static let wiggleDuration = 16 * 0.034
+
+  init(from start: CGPoint, to target: CGPoint) {
+    self.start = start
+    self.target = target
+    let distance = hypot(target.x - start.x, target.y - start.y)
+    travelDuration = distance < 1 ? 0 : min(0.45, 0.22 + distance / 2400)
+  }
+
+  func frame(at elapsed: TimeInterval) -> (point: CGPoint, rotation: CGFloat, finished: Bool) {
+    if elapsed < travelDuration {
+      let progress = max(0, elapsed) / travelDuration
+      let eased = progress * progress * (3 - 2 * progress)
+      return (CGPoint(x: start.x + (target.x - start.x) * eased, y: start.y + (target.y - start.y) * eased), 0, false)
+    }
+    let wiggle = (elapsed - travelDuration) / Self.wiggleDuration
+    if wiggle >= 1 { return (target, 0, true) }
+    return (target, 0.14 * sin(wiggle * 4 * .pi), false)
+  }
+}
+
+final class ObservationCursorAnimator {
+  private var timer: Timer?
+
+  func cancel() {
+    timer?.invalidate()
+    timer = nil
+  }
+
+  func start(_ motion: ObservationCursorMotion, draw: @escaping (CGPoint, CGFloat) -> Void) {
+    cancel()
+    let began = ProcessInfo.processInfo.systemUptime
+    let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
+      guard let self else { timer.invalidate(); return }
+      let frame = motion.frame(at: ProcessInfo.processInfo.systemUptime - began)
+      draw(frame.point, frame.rotation)
+      if frame.finished { self.cancel() }
+    }
+    self.timer = timer
+    RunLoop.main.add(timer, forMode: .common)
+  }
+
+  deinit { timer?.invalidate() }
+}
+
 final class OverlayCursorController {
   static let shared = OverlayCursorController()
+  static let observationAnimation = ObservationCursorAnimator()
 
   private let size = CGSize(width: 96, height: 96)
   private let hotspot = OverlayCursorView.hotspot
@@ -145,15 +195,29 @@ final class OverlayCursorController {
     window?.level = targetWindowLevel
   }
 
-  func showActivity(at point: CGPoint, wiggle: Bool = true) {
+  func showActivity(at point: CGPoint) {
     guard isFinitePoint(point) else {
       return
     }
     animate(to: point, duration: 0.22, settle: false)
-    if wiggle {
-      thinkingWiggle()
-    }
     extendVisibility()
+  }
+
+  // The read response can return as soon as its screenshot and AX tree are
+  // ready. AppKit continues drawing the same cursor between tool requests.
+  func showObservation(in entry: WindowEntry, at point: CGPoint) {
+    guard isFinitePoint(point) else { return }
+    configure(for: entry)
+    let start = animationStartPoint(for: point)
+    let motion = ObservationCursorMotion(from: start, to: point)
+    let heading = movementRotation(from: start, to: point)
+    move(to: motion.travelDuration == 0 ? point : start)
+    extendVisibility()
+    Self.observationAnimation.start(motion) { [weak self] framePoint, rotation in
+      guard let self else { return }
+      if self.currentPoint != framePoint { self.place(at: framePoint) }
+      self.view?.cursorAngle = heading + rotation
+    }
   }
 
   func extendVisibility(after delay: TimeInterval? = nil) {
@@ -209,6 +273,10 @@ final class OverlayCursorController {
       return
     }
     cancelHide()
+    place(at: point)
+  }
+
+  private func place(at point: CGPoint) {
     let window = ensureWindow()
     window.level = targetWindowLevel
     if let currentPoint {
@@ -273,19 +341,6 @@ final class OverlayCursorController {
     view?.pressed = false
     view?.pulseAlpha = 0
     view?.cursorScale = 1
-  }
-
-  func thinkingWiggle(cycles: Int = 2) {
-    _ = ensureWindow()
-    let baseAngle = view?.cursorAngle ?? 0
-    let frames = max(cycles * 8, 1)
-    for frame in 0...frames {
-      let progress = CGFloat(frame) / CGFloat(frames)
-      let wave = sin(progress * CGFloat(cycles) * 2 * .pi)
-      view?.cursorAngle = baseAngle + (wave * 0.14)
-      RunLoop.current.run(until: Date().addingTimeInterval(0.034))
-    }
-    view?.cursorAngle = baseAngle
   }
 
   func settleRotation() {
@@ -1171,20 +1226,18 @@ func windowCenter(_ entry: WindowEntry) -> CGPoint {
   CGPoint(x: entry.bounds.midX, y: entry.bounds.midY)
 }
 
-func revealObservationPoint(entry: WindowEntry?, point: CGPoint, wiggle: Bool = true) {
-  OverlayCursorController.shared.configure(for: entry)
-  OverlayCursorController.shared.showActivity(at: point, wiggle: wiggle)
-}
-
-func revealObservationPoint(appRef: String, entry: WindowEntry? = nil, wiggle: Bool = true) {
-  guard let targetEntry = entry ?? resolvedWindowInfo(appRef: appRef) else { return }
-  var point = windowCenter(targetEntry)
-  if let app = resolveApp(appRef), let focused = preferredKeyboardFocusElement(for: app),
-    let bounds = axBounds(focused) {
-    let focusPoint = keyboardFocusPoint(for: focused, bounds: bounds)
-    if targetEntry.bounds.contains(focusPoint) { point = focusPoint }
+func observationPoint(in entry: WindowEntry, elements: [ElementPayload]) -> CGPoint {
+  var editable: CGPoint?
+  for element in elements {
+    guard let bounds = element.bounds, bounds.width > 0, bounds.height > 0 else { continue }
+    let point = keyboardFocusPoint(role: element.role, bounds: bounds)
+    guard entry.bounds.contains(point) else { continue }
+    if element.focused == true { return point }
+    if editable == nil && (element.settable == true || element.role == kAXTextFieldRole as String || element.role == kAXTextAreaRole as String) {
+      editable = point
+    }
   }
-  revealObservationPoint(entry: targetEntry, point: point, wiggle: wiggle)
+  return editable ?? windowCenter(entry)
 }
 
 func quartzDisplayFrames() -> [CGRect] {
@@ -2191,7 +2244,10 @@ func preferredKeyboardFocusElement(for app: NSRunningApplication) -> AXUIElement
 }
 
 func keyboardFocusPoint(for element: AXUIElement, bounds: BoundsPayload) -> CGPoint {
-  let role = axString(element, kAXRoleAttribute as String) ?? ""
+  keyboardFocusPoint(role: axString(element, kAXRoleAttribute as String), bounds: bounds)
+}
+
+func keyboardFocusPoint(role: String?, bounds: BoundsPayload) -> CGPoint {
   let isLargeTextInput = (role == kAXTextAreaRole as String || role == "AXWebArea") && bounds.width > 180 && bounds.height > 80
   if isLargeTextInput {
     return CGPoint(
@@ -2248,12 +2304,14 @@ func getAppStateResult(
   let capture = sheet == nil ? resolvedEntry.map {
     readWindowCapture(app: app, entry: $0, backgroundOnly: backgroundOnly, exactWindow: exactWindow)
   } : nil
-  if !backgroundOnly, let capture { revealObservationPoint(appRef: appRef, entry: capture.entry) }
   let title = resolvedEntry?.title
   let bundleId = app?.bundleIdentifier ?? appRef
   let appName = app?.localizedName ?? resolvedEntry?.ownerName ?? appRef
   let screenshot = capture?.image
   let axSnapshot = (sheet ?? exactWindow ?? app.map(axRootElement(for:))).map { buildAXSnapshot(root: $0, maxElements: maxElements) }
+  if !backgroundOnly, let entry = capture?.entry {
+    OverlayCursorController.shared.showObservation(in: entry, at: observationPoint(in: entry, elements: axSnapshot?.elements ?? []))
+  }
   let bodyText = axSnapshot?.treeText ?? ""
   let treeText = bodyText.isEmpty
     ? "App=\(bundleId) (pid \(pid))\nWindow: \"\(title ?? "<unknown>")\", App: \(appName)."
@@ -2274,7 +2332,6 @@ func getAppStateResult(
     meta: MetaPayload(observedShape: "state+image", rawText: rawText),
     error: nil
   )
-  if !backgroundOnly { OverlayCursorController.shared.extendVisibility() }
   return result
 }
 
@@ -2371,7 +2428,7 @@ func withActivatedApp(
 
   OverlayCursorController.shared.configure(for: targetEntry)
   if let targetEntry {
-    OverlayCursorController.shared.showActivity(at: windowCenter(targetEntry), wiggle: false)
+    OverlayCursorController.shared.showActivity(at: windowCenter(targetEntry))
   }
   let result = action(targetApp)
 
@@ -3842,6 +3899,9 @@ func handleRequestLine(_ line: String) {
 
   do {
     let request = try decoder.decode(Request.self, from: Data(line.utf8))
+    if request.params["app"] != nil && request.method != "list_windows" {
+      OverlayCursorController.observationAnimation.cancel()
+    }
     var maxElements = 400
     if let limit = request.params["max_elements"] {
       guard request.method == "get_app_state", case .number(let raw) = limit,

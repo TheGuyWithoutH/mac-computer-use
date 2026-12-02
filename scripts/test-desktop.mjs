@@ -86,9 +86,12 @@ async function testDisplay(screen, helperPID) {
     const b = s.overlay;
     if (!b || !b.Width) return false;
     const centerX = b.X + b.Width / 2, centerY = b.Y + b.Height / 2;
-    return centerX >= s.windowX && centerX <= s.windowX + s.width &&
-      centerY >= s.windowY && centerY <= s.windowY + s.height;
-  }, "Visible helper overlay is on the wrong window/display");
+    const expectedTips = [
+      [s.windowX + s.fieldX, s.windowY + s.fieldY],
+      [s.windowX + s.width / 2, s.windowY + s.height / 2],
+    ];
+    return expectedTips.some(([x, y]) => Math.hypot(centerX - x, centerY - y) <= 2);
+  }, "Visible helper cursor did not reach the expected field or window center on the target display");
   assert.equal(png.readUInt32BE(16), observed.width);
   assert.equal(png.readUInt32BE(20), observed.height);
   assert.equal((await target()).front, witness, "get_app_state changed focus");
@@ -96,13 +99,6 @@ async function testDisplay(screen, helperPID) {
   await writeFile(picture, png);
   await run(path.join(tmp, "fixture"), ["--pixel", picture, String(observed.probeX), String(observed.probeY), "teal"]);
   await run(path.join(tmp, "fixture"), ["--pixel", picture, String(observed.probeX + 40), String(observed.probeY), "red"]);
-  const tip = { x: observed.overlay.X + observed.overlay.Width / 2, y: observed.overlay.Y + observed.overlay.Height / 2 };
-  const expectedTips = [
-    [observed.windowX + observed.fieldX, observed.windowY + observed.fieldY],
-    [observed.windowX + observed.width / 2, observed.windowY + observed.height / 2],
-  ];
-  assert.ok(expectedTips.some(([x, y]) => Math.hypot(tip.x - x, tip.y - y) <= 2),
-    "Cursor tip missed the observed field/window center: " + JSON.stringify({tip, expectedTips}));
   const elements = result.snapshot.elements;
   const button = elements.find(el => el.id === "countButton") ?? elements.find(el => el.role === "AXButton" && (el.title === "Count press" || el.description === "Count press"));
   const field = elements.find(el => el.role === "AXTextField");
