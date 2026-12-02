@@ -96,7 +96,6 @@ async function testDisplay(screen, helperPID) {
   const scroll = elements.find(el => el.role === "AXScrollArea");
   assert.ok(button && field && scroll, "Fixture accessibility controls missing: " + JSON.stringify(elements.map(({id, role}) => [id, role])));
   assert.equal((await target()).front, witness, "Pixel inspection changed focus");
-  await until(target, s => s.front === witness, "Setup or read-only snapshot took focus before the semantic click");
   await act("click", { element_index: button.id ?? button.index });
   await until(target, s => s.presses === 1 && s.front === witness, "Background button press or focus check failed");
   await act("performSecondaryAction", { action: "Press", element_index: button.index });
@@ -114,7 +113,9 @@ async function testDisplay(screen, helperPID) {
   await until(target, s => s.scroll !== before.scroll && s.front === witness, "Scroll or focus restore failed");
   await act("drag", { from_x: pos.probeX, from_y: pos.probeY, to_x: pos.probeX + 28, to_y: pos.probeY + 10 });
   await until(target, s => s.drags > 0 && s.front === witness, "Drag or focus restore failed");
-  assert.ok((await target()).pointerTravel <= 1, "System pointer moved while the helper was acting");
+  const travel = (await target()).pointerTravel;
+  assert.ok(travel <= 1, "System pointer moved " + travel + " points during desktop actions");
+  console.log("Maximum sampled system pointer travel: " + travel + " points.");
   console.log("Passed all ten native tools on display " + (screen + 1) + ", including overlay placement, screenshot dimensions and target pixel, background presses, typing, scrolling, dragging and restored focus.");
   for (const child of processes.splice(0)) child.kill();
 }
