@@ -35,9 +35,23 @@ print(resolveFixture(dvorak, key: "v", flags: cmd)?.0 == UInt16(kVK_ANSI_V))
 print(usAt?.0 == UInt16(kVK_ANSI_2) && usAt?.1 == shift)
 print(modifierFlags(from: ["CMD", "shift"][...]) == [cmd, shift])
 print(modifierFlags(from: ["unknown"][...]) == nil)
+
+// Route the French key equivalent directly through a menu into an offscreen
+// text view. No window opens and no event enters the system event queue.
+NSApplication.shared.setActivationPolicy(.prohibited)
+let field = NSTextView(frame: .zero)
+field.string = "alpha"
+field.setSelectedRange(NSRange(location: 5, length: 0))
+let menu = NSMenu()
+let item = menu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+item.target = field
+let (code, eventFlags) = frA!
+let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .init(rawValue: UInt(eventFlags.rawValue)),
+  timestamp: 0, windowNumber: 0, context: nil, characters: "a", charactersIgnoringModifiers: "a", isARepeat: false, keyCode: code)!
+print(menu.performKeyEquivalent(with: event) && field.selectedRange() == NSRange(location: 0, length: 5))
 `;
   const result = spawnSync("xcrun", ["swift", "-"], { input: helper + "\n" + fixture, encoding: "utf8", timeout: 180_000 });
   assert.ifError(result.error);
   assert.equal(result.status, 0, result.stderr);
-  assert.deepEqual(result.stdout.trim().split("\n"), Array(8).fill("true"));
+  assert.deepEqual(result.stdout.trim().split("\n"), Array(9).fill("true"));
 });

@@ -3,6 +3,13 @@ name: Publish package
 on:
   workflow_dispatch:
     inputs:
+      runner:
+        description: "macOS runner for release verification"
+        type: choice
+        default: macos-latest
+        options:
+          - macos-latest
+          - macos-15-intel
       tag:
         description: "npm dist-tag to publish"
         required: true
@@ -20,7 +27,7 @@ permissions:
 jobs:
   publish:
     name: Publish npm package
-    runs-on: macos-latest
+    runs-on: ${{ inputs.runner }}
 
     steps:
       - name: Check out repository
