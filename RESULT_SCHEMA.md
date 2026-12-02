@@ -228,6 +228,10 @@ Clone rule:
 - include screenshot artifact when available
 - optionally include tool-specific payload in `data`
 
+### `scroll`
+
+The native result reports `data.scrollMethod` and `data.scrollMovement`. Movement is `verified` when a scrollbar value moved in the requested direction, `at_boundary` when already at that end, or `unverified` when the helper dispatched a wheel event without a readable scrollbar. A readable scrollbar that stays in place after dispatch returns an Accessibility error.
+
 ### `set_value`
 
 - success should follow the same refreshed-state rule

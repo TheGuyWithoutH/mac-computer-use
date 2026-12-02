@@ -1312,7 +1312,9 @@ func captureStageThumbnail(_ entry: WindowEntry, displays: [CGRect],
     return WindowCapture(entry: refreshed, image: nil,
       warning: "Only thumbnail-sized window bounds were available. Bring the window onto the current stage and refresh before using screenshot coordinates.")
   }
-  return WindowCapture(entry: refreshed, image: capture(refreshed), warning: nil)
+  let image = capture(refreshed)
+  return WindowCapture(entry: refreshed, image: image,
+    warning: image == nil ? "The window bounds changed, but a full-size screenshot could not be verified. Refresh the window state before using screenshot coordinates." : nil)
 }
 
 func readWindowCapture(app: NSRunningApplication?, entry: WindowEntry) -> WindowCapture {
@@ -1337,7 +1339,7 @@ func readWindowCapture(app: NSRunningApplication?, entry: WindowEntry) -> Window
   }, materialize: {
     guard app?.processIdentifier == entry.pid else { return nil }
     return addStageManagerThumbnailToCurrentStack(entry: entry, display: display, displays: displays)
-  }, capture: { captureWindowScreenshot($0) })
+  }, capture: { captureWindowScreenshot($0, verifying: $0.bounds.size) })
 }
 
 func screenPoint(forScreenshotPoint point: CGPoint, windowBounds: CGRect) -> CGPoint {
@@ -2713,7 +2715,7 @@ func scrollResult(params: [String: JSONValue]) -> ResultPayload {
   OverlayCursorController.shared.animate(to: point, duration: 0.14)
   OverlayCursorController.shared.pulse(axis.vertical ? .verticalScroll : .horizontalScroll)
   OverlayCursorController.shared.extendVisibility()
-  return scrollSnapshot(appRef: appRef, method: method!, movement: before == nil ? "unverified" : "verified")
+  return scrollSnapshot(appRef: appRef, method: method ?? "window_wheel", movement: before == nil ? "unverified" : "verified")
 }
 
 func checkPermissionsResult() -> ResultPayload {

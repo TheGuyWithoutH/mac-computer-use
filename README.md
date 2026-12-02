@@ -173,7 +173,7 @@ This is one of the strongest background-safe paths.
 
 ### `scroll`
 
-Scrolls at the target element’s scrollable ancestor.
+Scrolls the nearest scroll area by the requested number of pages. The native helper uses Accessibility page controls or the scrollbar where available. When a custom control exposes no readable position, the result marks wheel delivery as unverified.
 
 ### `perform_secondary_action`
 
@@ -195,18 +195,13 @@ What already works:
 - app listing
 - app/window state snapshots with accessibility tree text
 - screenshot artifacts in MCP responses
-- Stage Manager thumbnail materialization for screenshots without moving the hardware cursor
 - semantic element IDs like `main`, `AllClear`, `Delete`
 - background-first AX actions where macOS allows it
 - pointer actions with focus restore
 - a visible animated second cursor overlay
 - cursor observability during state reads, app activation, text input, and pointer actions
 
-Stage Manager note:
-
-- when a target app is represented only as a Stage Manager side thumbnail, the native helper attempts to add it to the current stage through `WindowManager` Accessibility actions before capturing
-- this avoids using the user's real cursor and then restores the previous frontmost app
-- the mechanism relies on nonstandard macOS AX actions such as `AXAddToStage`, so behavior may vary across macOS versions
+For a window in the Stage Manager strip, `get_app_state` first tries to capture that window without activating it. It checks the frame against the window’s Accessibility dimensions and rejects an enlarged or padded thumbnail. If it cannot verify the frame, it tries to bring the window onto the current stage through WindowManager and restore the previous app. If the window stays thumbnail-sized, the response includes the available Accessibility tree and a warning. Bring the window onto the current stage and refresh to get a screenshot.
 
 Current limitations:
 

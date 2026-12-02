@@ -99,8 +99,8 @@ async function testDisplay(screen, helperPID) {
   const elements = result.snapshot.elements;
   const button = elements.find(el => el.id === "countButton") ?? elements.find(el => el.role === "AXButton" && (el.title === "Count press" || el.description === "Count press"));
   const field = elements.find(el => el.role === "AXTextField");
-  const scroll = elements.find(el => el.role === "AXScrollArea");
-  assert.ok(button && field && scroll, "Fixture accessibility controls missing: " + JSON.stringify(elements.map(({id, role}) => [id, role])));
+  const scrollElement = elements.find(el => el.role === "AXScrollArea");
+  assert.ok(button && field && scrollElement, "Fixture accessibility controls missing: " + JSON.stringify(elements.map(({id, role}) => [id, role])));
   assert.equal((await target()).front, witness, "Pixel inspection changed focus");
   await act("click", { element_index: button.id ?? button.index });
   await until(target, s => s.presses === 1 && s.front === witness, "Background button press or focus check failed");
@@ -127,8 +127,11 @@ async function testDisplay(screen, helperPID) {
     },
     async function scroll() {
       const before = await target();
-      await act("scroll", { direction: "down", element_index: scroll.index, pages: 1 });
-      await until(target, s => s.scroll !== before.scroll && s.front === witness, "Scroll or focus restore failed");
+      const down = await act("scroll", { direction: "down", element_index: scrollElement.index, pages: 1 });
+      const after = await until(target, s => s.scroll > before.scroll && s.front === witness, "Scroll down or focus restore failed");
+      assert.equal(down.data?.scrollMovement, "verified", "Native scroll area did not expose verified movement");
+      await act("scroll", { direction: "up", element_index: scrollElement.index, pages: 1 });
+      await until(target, s => s.scroll < after.scroll && s.front === witness, "Scroll up or focus restore failed");
     },
   ]) {
     try { await verify(); }
