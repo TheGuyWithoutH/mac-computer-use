@@ -73,7 +73,7 @@ precondition(selectionOutcome(.success) { false } == .selectionUnconfirmed)
 
 // The hosted NSOpenPanel exposed two direct confirmation buttons after an AXSplitGroup.
 func sheetChildOrder(parent: String, childRoles: [String]) -> [Int] {
-  orderedSheetChildren(parent: parent, children: Array(childRoles.indices)) { childRoles[$0] }
+  orderedSheetChildren(parent: parent, children: Array(childRoles.indices)) { childRoles[$0] }.map(\.element)
 }
 let sheetRoles = ["AXSplitGroup", "AXStaticText", "AXGroup", "AXMenuButton", "AXButton", "AXButton"]
 precondition(sheetChildOrder(parent: "AXSheet", childRoles: sheetRoles) == [1, 3, 4, 5, 0, 2])
@@ -93,28 +93,40 @@ struct TestNode {
 let oldFiles = (0..<120).map { number in
   TestNode("AXGroup", "", (0..<4).map { TestNode("AXTextField", "ancestor-\(number)-\($0)") })
 }
-let ancestorColumn = TestNode("AXScrollArea", "", [TestNode("AXList", "", oldFiles)])
+let selectedFolder = TestNode("AXGroup", "selected folder", [TestNode("AXStaticText", "Projects")])
+let ancestorScroll = TestNode("AXScrollBar", "previous directory scrollbar")
+let ancestorColumn = TestNode("AXScrollArea", "", [TestNode("AXList", "", oldFiles + [selectedFolder]), ancestorScroll])
 let currentColumn = TestNode("AXScrollArea", "", [TestNode("AXList", "", [
   TestNode("AXGroup", "", [TestNode("AXTextField", "beta.txt")])])])
 let wrapper = TestNode("AXScrollArea", "", [ancestorColumn, currentColumn])
 let browserBranch = TestNode("AXSplitGroup", "", [TestNode("AXBrowser", "", [wrapper])])
 let controls = TestNode("AXSplitGroup", "", [browserBranch, TestNode("AXButton", "Cancel"), TestNode("AXButton", "Open")])
 let testSheet = TestNode("AXSheet", "", [controls])
-func sample(_ sheetPolicy: Bool) -> [String] {
+func sample(_ sheetPolicy: Bool, limit: Int = 400) -> [String] {
   var names: [String] = []
-  typealias Visit = (node: TestNode, inBrowser: Bool)
-  let first: Visit = (testSheet, false)
-  traverseAXTree(root: first, shallowDepth: sheetPolicy ? 3 : nil, isFull: { names.count >= 400 }) { visit in
+  typealias Visit = (node: TestNode, inBrowser: Bool, earlierColumn: Bool)
+  let first: Visit = (testSheet, false, false)
+  traverseAXTree(root: first, shallowDepth: sheetPolicy ? 3 : nil, isFull: { names.count >= limit }) { visit in
     let node = visit.node
     names.append(node.name)
     let inBrowser = visit.inBrowser || node.role == "AXBrowser"
-    let children = sheetPolicy ? orderedSheetChildren(parent: node.role, inColumnBrowser: inBrowser, children: node.children) { $0.role } : node.children
-    return children.map { ($0, inBrowser) }
+    let compact = sheetPolicy && visit.earlierColumn && isSheetCollection(node.role)
+    let rows = compact ? node.children.filter { $0.name == "selected folder" } : node.children
+    let children = sheetPolicy ? orderedSheetChildren(parent: node.role, inColumnBrowser: inBrowser, children: rows) { $0.role }
+      : rows.map { (element: $0, earlierColumn: false) }
+    return children.map { ($0.element, inBrowser, $0.earlierColumn || (visit.earlierColumn && !compact)) }
   }
   return names
 }
 let scopedTree = sample(true), documentTree = sample(false)
-precondition(scopedTree.count == 400 && scopedTree.contains("beta.txt") && scopedTree.prefix(10).contains("Open"))
+precondition(scopedTree.count < 25 && scopedTree.contains("beta.txt") && scopedTree.prefix(10).contains("Open"))
+precondition(scopedTree.contains("Projects") && scopedTree.contains("previous directory scrollbar"))
+precondition(!scopedTree.contains { $0.hasPrefix("ancestor-") })
+let itemIndex = scopedTree.firstIndex(of: "beta.txt")!
+precondition(sample(true, limit: lookupPresentationLimit(String(itemIndex))!) == Array(scopedTree.prefix(itemIndex + 1)))
+precondition(lookupPresentationLimit("0") == 1 && lookupPresentationLimit("399") == 400)
+precondition(lookupPresentationLimit("01") == nil && lookupPresentationLimit("400") == nil)
+precondition(lookupPresentationLimit("Button2") == 400) // detect semantic-ID collisions
 precondition(scopedTree == sample(true)) // identical element IDs for observation and follow-up action
 precondition(!documentTree.contains("beta.txt") && !documentTree.contains("Open"))
 
@@ -159,6 +171,7 @@ precondition(scoped("get_app_state", ["app": .string("fixture"), "sheet_ref": .s
 precondition(scoped("click", ["app": .string("fixture"), "window_id": .number(12), "sheet_ref": .null]) == "stale_sheet")
 precondition(scoped("click", ["window_id": .number(12), "background_only": .bool(true)]) == "requires_foreground")
 precondition(scoped("scroll", ["window_id": .number(12), "sheet_ref": .string("old"), "background_only": .bool(true)]) == "requires_foreground")
+precondition(scoped("scroll", ["app": .string("fixture"), "window_id": .number(12)]) == "unsupported_action")
 precondition(scoped("get_app_state", ["app": .string("fixture")]) == nil)
 print("passed")
 exit(0)

@@ -125,6 +125,14 @@ export async function testWindowDesktop({ root, tmp, baseId, launch, until, stat
     child.stdin.write(command + "\n");
     return until(oracle, s => s.commands === prev + 1, command + " was not acknowledged");
   }
+  async function logScrollState(window, phase) {
+    try {
+      const { stdout } = await run(probe, ["--scroll-info", String(child.pid), String(window)], { timeout: 15000 });
+      console.log("Native picker scrollbars " + phase + ":", JSON.stringify(JSON.parse(stdout)));
+    } catch (error) {
+      console.log("Native picker scrollbar inspection " + phase + ":", error.message);
+    }
+  }
   async function revealFile(sheet, snapshot, name) {
     let pos = filePosition(snapshot, name);
     assert.ok(pos, "Cannot locate " + name + " and its AXSheet frame");
@@ -132,19 +140,29 @@ export async function testWindowDesktop({ root, tmp, baseId, launch, until, stat
       assert.ok(page <= 10, "File remained outside its sheet after ten single-page scrolls");
       const direction = pos.direction;
       const index = elementRef(snapshot.elements, pos.file);
-      const receipt = await call("scroll", { ...sheet, element_index: index, direction, pages: 1 });
-      const result = receipt.structuredContent;
-      const evidence = { name, page, direction, element: index, point: pos.point, frame: pos.frame,
-        movement: result?.data?.scrollMovement, error: result?.error };
-      console.log("Picker scroll:", JSON.stringify(evidence));
-      assert.ok(result?.ok && !receipt.isError, "Scoped file scroll failed: " + JSON.stringify(evidence));
-      const before = pos.gaps[direction];
-      snapshot = await observeUntil(sheet, s => {
-        const next = filePosition(s, name);
-        if (!next || (next.gaps[direction] > 0 && next.gaps[direction] >= before - 0.5)) return false;
-        pos = next;
-        return true;
-      }, "File did not move toward the sheet after scoped scroll: " + JSON.stringify(evidence));
+      await logScrollState(sheet.window_id, "before dispatch");
+      const started = Date.now();
+      const target = { name, page, direction, element: index, point: pos.point, fileBounds: pos.file.bounds,
+        sheetBounds: pos.frame, ...sheet, attachedSheetID: (await oracle()).documents.B.attachedSheetID };
+      console.log("Sending picker scroll:", JSON.stringify({ ...target, at: new Date(started).toISOString() }));
+      try {
+        const receipt = await call("scroll", { ...sheet, element_index: index, direction, pages: 1 });
+        const result = receipt.structuredContent;
+        const evidence = { ...target, elapsedMs: Date.now() - started, movement: result?.data?.scrollMovement, error: result?.error };
+        console.log("Picker scroll receipt:", JSON.stringify(evidence));
+        assert.ok(result?.ok && !receipt.isError, "Scoped file scroll failed: " + JSON.stringify(evidence));
+        const before = pos.gaps[direction];
+        snapshot = await observeUntil(sheet, s => {
+          const next = filePosition(s, name);
+          if (!next || (next.gaps[direction] > 0 && next.gaps[direction] >= before - 0.5)) return false;
+          pos = next;
+          return true;
+        }, "File did not move toward the sheet after scoped scroll: " + JSON.stringify(evidence));
+      } catch (error) {
+        console.error("Picker scroll failed:", JSON.stringify({ ...target, elapsedMs: Date.now() - started, error: error.message }));
+        await logScrollState(sheet.window_id, "after failure");
+        throw error;
+      }
       console.log("Picker after scroll:", JSON.stringify({ name, page, point: pos.point, frame: pos.frame }));
     }
     return { snapshot, file: pos.file, ref: elementRef(snapshot.elements, pos.file) };

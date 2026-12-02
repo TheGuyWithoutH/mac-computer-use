@@ -80,6 +80,60 @@ func reportPoint(pid: pid_t, point: CGPoint) throws {
   FileHandle.standardOutput.write(try json(result))
 }
 
+// Inspect only B's attached sheet and the immediate structure of its AXBrowser.
+func reportScroll(pid: pid_t, windowID: CGWindowID) throws {
+  guard NSRunningApplication(processIdentifier: pid)?.bundleIdentifier?.hasPrefix("org.example.mac-use-") == true,
+        let cg = (CGWindowListCopyWindowInfo(.optionIncludingWindow, windowID) as? [[String: Any]])?.first,
+        cg[kCGWindowOwnerPID as String] as? Int32 == pid,
+        let dictionary = cg[kCGWindowBounds as String] as? NSDictionary, let window = CGRect(dictionaryRepresentation: dictionary)
+  else { stop("Expected a live window owned by this fixture") }
+  let app = AXUIElementCreateApplication(pid)
+  AXUIElementSetMessagingTimeout(app, 0.5)
+  func role(_ node: AXUIElement) -> String { attributeValue(node, kAXRoleAttribute) as? String ?? "" }
+  func children(_ node: AXUIElement) -> [AXUIElement] { attributeValue(node, kAXChildrenAttribute) as? [AXUIElement] ?? [] }
+  let frame = [window.minX, window.minY, window.width, window.height]
+  let matches = (attributeValue(app, kAXWindowsAttribute) as? [AXUIElement] ?? []).filter { node in
+    guard let bounds = rect(node) else { return false }
+    return zip(frame, bounds).allSatisfy { abs($0 - $1) <= 2 }
+  }
+  guard matches.count == 1 else { stop("Expected exactly one fixture AXWindow matching window \(windowID), got \(matches.count)") }
+  let sheets = children(matches[0]).filter { role($0) == kAXSheetRole as String }
+  guard sheets.count == 1 else { stop("Window \(windowID) has \(sheets.count) direct AXSheets") }
+  var browser: AXUIElement?
+  func findBrowser(_ node: AXUIElement, _ depth: Int) {
+    let kind = role(node)
+    if kind == kAXBrowserRole as String { browser = node; return }
+    guard depth < 7, ["AXSheet", "AXSplitGroup", "AXGroup", "AXScrollArea"].contains(kind) else { return }
+    for child in children(node).prefix(24) where browser == nil { findBrowser(child, depth + 1) }
+  }
+  findBrowser(sheets[0], 0)
+  guard let browser else { stop("No AXBrowser under the addressed sheet") }
+  func barInfo(_ bar: AXUIElement) -> [String: Any] {
+    var settable = DarwinBoolean(false)
+    let status = AXUIElementIsAttributeSettable(bar, kAXValueAttribute as CFString, &settable)
+    var info: [String: Any] = ["settableStatus": status.rawValue, "settable": settable.boolValue]
+    for (key, attr) in [("value", kAXValueAttribute), ("min", kAXMinValueAttribute), ("max", kAXMaxValueAttribute),
+                        ("orientation", kAXOrientationAttribute), ("enabled", kAXEnabledAttribute)] {
+      info[key] = attributeValue(bar, attr)
+    }
+    info["bounds"] = rect(bar)
+    return info
+  }
+  let areas = [browser] + children(browser).prefix(24).filter { role($0) == kAXScrollAreaRole as String }
+  let report = areas.map { area -> [String: Any] in
+    let direct = children(area).prefix(32)
+    var bars = direct.filter { role($0) == kAXScrollBarRole as String }
+    for key in [kAXHorizontalScrollBarAttribute, kAXVerticalScrollBarAttribute] {
+      if let bar = linkedElement(area, key), !bars.contains(where: { CFEqual($0, bar) }) { bars.append(bar) }
+    }
+    var item: [String: Any] = ["role": role(area), "bars": bars.map(barInfo),
+      "columnFrames": direct.filter { role($0) == kAXScrollAreaRole as String }.compactMap(rect)]
+    item["bounds"] = rect(area)
+    return item
+  }
+  FileHandle.standardOutput.write(try json(["windowID": windowID, "areas": report]))
+}
+
 // Sample independently of the fixture's AppKit run loop while it services the addressed action.
 final class PointerWitness {
   private let queue = DispatchQueue(label: "mac-use.fixture.pointer")
@@ -304,6 +358,11 @@ final class Fixture: NSObject, NSApplicationDelegate {
   }
 }
 let args = CommandLine.arguments
+if args.count == 4, args[1] == "--scroll-info", let pid = Int32(args[2]), let id = CGWindowID(args[3]) {
+  _ = NSApplication.shared.setActivationPolicy(.prohibited)
+  do { try reportScroll(pid: pid, windowID: id) } catch { stop(String(describing: error)) }
+  exit(0)
+}
 if args.count == 5, args[1] == "--point", let pid = Int32(args[2]), let x = Double(args[3]), let y = Double(args[4]),
    x.isFinite, y.isFinite {
   _ = NSApplication.shared.setActivationPolicy(.prohibited)
