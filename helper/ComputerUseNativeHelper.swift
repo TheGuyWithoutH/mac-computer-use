@@ -1385,7 +1385,9 @@ func captureStageThumbnail(_ entry: WindowEntry, displays: [CGRect], backgroundO
 func readWindowCapture(app: NSRunningApplication?, entry: WindowEntry, backgroundOnly: Bool, exactWindow: AXUIElement? = nil) -> WindowCapture {
   let displays = quartzDisplayFrames()
   guard let display = stageManagerDisplay(for: entry.bounds, displays: displays) else {
-    return WindowCapture(entry: entry, image: captureWindowScreenshot(entry, backgroundOnly: backgroundOnly), warning: nil)
+    var warning: String?
+    let image = captureWindowScreenshot(entry, backgroundOnly: backgroundOnly) { warning = $0 }
+    return WindowCapture(entry: entry, image: image, warning: warning)
   }
   return captureStageThumbnail(entry, displays: displays, backgroundOnly: backgroundOnly, readFullSize: {
     guard let app, app.processIdentifier == entry.pid else { return nil }
@@ -2327,7 +2329,9 @@ func getAppStateResult(
     artifacts: screenshot,
     data: nil,
     warnings: (axSnapshot?.warnings ?? ["Accessibility tree extraction is unavailable for this app instance."]) + [
-      sheet != nil ? "This snapshot contains the attached sheet’s Accessibility tree." : capture?.warning ?? (screenshot == nil ? "Window capture was unavailable. Check Screen Recording with check_permissions and make sure the target window is visible." : nil)
+      sheet != nil ? "This snapshot contains the attached sheet’s Accessibility tree." : capture?.warning ?? (resolvedEntry == nil
+        ? "WindowServer reported no matching on-screen application window for PID \(pid)."
+        : (screenshot == nil ? "Window capture was unavailable. Check Screen Recording with check_permissions and make sure the target window is visible." : nil))
     ].compactMap { $0 },
     meta: MetaPayload(observedShape: "state+image", rawText: rawText),
     error: nil
@@ -2341,19 +2345,35 @@ func pngData(from image: CGImage) -> Data? {
 }
 
 // Drain stdout while the child is writing. A normal base64 PNG can exceed the pipe buffer.
-func captureHelperOutput(arguments: [String]) -> String? {
+private final class CaptureStderr {
+  var data = Data()
+  let finished = DispatchSemaphore(value: 0)
+
+  func drain(_ handle: FileHandle) {
+    defer { finished.signal() }
+    while let chunk = try? handle.read(upToCount: 4096), !chunk.isEmpty {
+      data.append(chunk.prefix(1024 - data.count))
+    }
+  }
+}
+
+func captureHelperOutput(arguments: [String], onFailure: ((String) -> Void)? = nil) -> String? {
   let executable = URL(fileURLWithPath: CommandLine.arguments[0])
   let process = Process()
   process.executableURL = executable.deletingLastPathComponent().appendingPathComponent("WindowCaptureHelper")
   process.arguments = arguments
   let pipe = Pipe()
   process.standardOutput = pipe
-  process.standardError = FileHandle.nullDevice
+  let errors = Pipe()
+  process.standardError = errors
   do {
     try process.run()
   } catch {
+    onFailure?("The capture helper could not start.")
     return nil
   }
+  let diagnostics = CaptureStderr()
+  DispatchQueue.global().async { diagnostics.drain(errors.fileHandleForReading) }
 
   let timeout = DispatchWorkItem {
     if process.isRunning { process.terminate() }
@@ -2362,7 +2382,15 @@ func captureHelperOutput(arguments: [String]) -> String? {
   defer { timeout.cancel() }
   let data = pipe.fileHandleForReading.readDataToEndOfFile()
   process.waitUntilExit()
-  guard process.terminationStatus == 0 else { return nil }
+  diagnostics.finished.wait()
+  guard process.terminationStatus == 0 else {
+    // Only expose the helper's own diagnostics, never arbitrary framework output.
+    let reason = String(decoding: diagnostics.data, as: UTF8.self).split(separator: "\n").last {
+      $0.hasPrefix("screen capture ") || $0 == "Screen Recording permission is missing" || $0 == "Unable to prohibit capture helper activation"
+    }
+    onFailure?("Capture helper \(process.terminationReason == .uncaughtSignal ? "signal" : "exit") \(process.terminationStatus). \(reason ?? "No capture diagnostic.")")
+    return nil
+  }
   return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
 }
 
@@ -2463,22 +2491,38 @@ final class CaptureWorker {
 let windowCaptureWorker = CaptureWorker(executable: URL(fileURLWithPath: CommandLine.arguments[0])
   .deletingLastPathComponent().appendingPathComponent("WindowCaptureHelper"))
 
-func capturePNGMatches(_ png: Data, expected: CGSize) -> Bool {
+func capturePNGDimensions(_ png: Data) -> CGSize? {
   guard (45...128 * 1024 * 1024).contains(png.count),
     png.starts(with: [137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82]),
-    png.suffix(12).elementsEqual([0,0,0,0,73,69,78,68,174,66,96,130]) else { return false }
+    png.suffix(12).elementsEqual([0,0,0,0,73,69,78,68,174,66,96,130]) else { return nil }
   let width = png[16..<20].reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
   let height = png[20..<24].reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
-  return width > 0 && height > 0 && abs(CGFloat(width) - expected.width) <= 1 && abs(CGFloat(height) - expected.height) <= 1
+  return width > 0 && height > 0 ? CGSize(width: Int(width), height: Int(height)) : nil
 }
 
-func captureWindowScreenshot(_ entry: WindowEntry, verifying size: CGSize? = nil, backgroundOnly: Bool = false) -> ArtifactsPayload? {
+func capturePNGMatches(_ png: Data, expected: CGSize) -> Bool {
+  guard let size = capturePNGDimensions(png) else { return false }
+  return abs(size.width - expected.width) <= 1 && abs(size.height - expected.height) <= 1
+}
+
+func captureWindowScreenshot(_ entry: WindowEntry, verifying size: CGSize? = nil, backgroundOnly: Bool = false,
+                            onFailure: (String) -> Void = { _ in }) -> ArtifactsPayload? {
   if backgroundOnly {
     // The one-shot helper checks the Screen Recording grant before initializing nonactivating AppKit.
     var arguments = ["--pid", String(entry.pid), "--window-id", String(entry.windowID), "--background-only"]
     if let size { arguments += ["--verify-size", String(Double(size.width)), String(Double(size.height))] }
-    guard let base64 = captureHelperOutput(arguments: arguments), let png = Data(base64Encoded: base64),
-      capturePNGMatches(png, expected: size ?? entry.bounds.size) else { return nil }
+    var reason: String?
+    let target = "PID \(entry.pid) window \(entry.windowID) at \(entry.bounds)"
+    guard let base64 = captureHelperOutput(arguments: arguments, onFailure: { reason = $0 }) else {
+      onFailure("Could not capture \(target). \(reason ?? "No response.")")
+      return nil
+    }
+    let png = Data(base64Encoded: base64)
+    guard let png, capturePNGMatches(png, expected: size ?? entry.bounds.size) else {
+      let raster = png.flatMap(capturePNGDimensions).map { "\($0.width)×\($0.height)" } ?? "invalid"
+      onFailure("Could not capture \(target). Helper exited 0. PNG dimensions \(raster), expected \(size ?? entry.bounds.size).")
+      return nil
+    }
     return ArtifactsPayload(screenshotMimeType: "image/png", screenshotBase64: base64)
   }
   guard let png = windowCaptureWorker.capture(entry, verifying: size, backgroundOnly: false) else { return nil }

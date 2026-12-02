@@ -126,7 +126,7 @@ func sensibleSize(_ size: CGSize) -> Bool {
     size.width <= 32768 && size.height <= 32768 && size.width * size.height <= 64 * 1024 * 1024
 }
 
-func captureWindow(_ window: SCWindow, verifying expectedSize: CGSize?, timeoutSeconds: TimeInterval = 2) -> CGImage? {
+func captureWindow(_ window: SCWindow, verifying expectedSize: CGSize?, timeoutSeconds: TimeInterval = 2) throws -> CGImage {
   let semaphore = DispatchSemaphore(value: 0)
   let filter = SCContentFilter(desktopIndependentWindow: window)
   let config = SCStreamConfiguration()
@@ -134,9 +134,9 @@ func captureWindow(_ window: SCWindow, verifying expectedSize: CGSize?, timeoutS
   // even on Retina, so the window origin is the only offset needed for events.
   config.ignoreShadowsSingleWindow = true
   config.ignoreGlobalClipSingleWindow = true
-  if let expectedSize, !matchesSize(filter.contentRect.size, expectedSize) { return nil }
+  if let expectedSize, !matchesSize(filter.contentRect.size, expectedSize) { throw CaptureFailure.image }
   let size = expectedSize ?? window.frame.size
-  guard sensibleSize(size) else { return nil }
+  guard sensibleSize(size) else { throw CaptureFailure.image }
   config.scalesToFit = expectedSize == nil
   config.width = max(Int(size.width.rounded(.up)), 1)
   config.height = max(Int(size.height.rounded(.up)), 1)
@@ -156,9 +156,8 @@ func captureWindow(_ window: SCWindow, verifying expectedSize: CGSize?, timeoutS
     }
   }
 
-  guard semaphore.wait(timeout: .now() + timeoutSeconds) == .success else {
-    return nil
-  }
+  guard semaphore.wait(timeout: .now() + timeoutSeconds) == .success else { throw CaptureFailure.imageTimeout }
+  guard let image else { throw CaptureFailure.image }
   return image
 }
 
@@ -203,6 +202,9 @@ struct CaptureTicket: Decodable {
 enum CaptureFailure: String, Error {
   case window = "screen capture window lookup failed"
   case image = "screen capture image capture failed"
+  case listTimeout = "screen capture window lookup failed (ScreenCaptureKit timed out listing windows)"
+  case imageTimeout = "screen capture image capture failed (ScreenCaptureKit timed out capturing the window)"
+  case listUnavailable = "screen capture window lookup failed (ScreenCaptureKit returned no window list)"
 }
 
 func capturePNG(_ request: CaptureRequest, expectedOutput: CGSize? = nil) throws -> Data {
@@ -213,10 +215,11 @@ func capturePNG(_ request: CaptureRequest, expectedOutput: CGSize? = nil) throws
     list = fresh
     ready.signal()
   }
-  guard ready.wait(timeout: .now() + 2) == .success, let list,
-    let window = chooseWindow(in: list, request: request) else { throw CaptureFailure.window }
-  guard let image = captureWindow(window, verifying: request.verifiedSize),
-    expectedOutput.map({ matchesSize(CGSize(width: image.width, height: image.height), $0) }) ?? true,
+  guard ready.wait(timeout: .now() + 2) == .success else { throw CaptureFailure.listTimeout }
+  guard let list else { throw CaptureFailure.listUnavailable }
+  guard let window = chooseWindow(in: list, request: request) else { throw CaptureFailure.window }
+  let image = try captureWindow(window, verifying: request.verifiedSize)
+  guard expectedOutput.map({ matchesSize(CGSize(width: image.width, height: image.height), $0) }) ?? true,
     let data = pngData(from: image) else { throw CaptureFailure.image }
   return data
 }
@@ -228,8 +231,7 @@ func initializeCaptureApp(prohibitActivation: Bool) {
   }
 }
 
-if Array(CommandLine.arguments.dropFirst()) == ["--session"] {
-  initializeCaptureApp(prohibitActivation: true)
+func serveCaptureSession() -> Never {
   var line = [CChar](repeating: 0, count: 1024)
   while fgets(&line, Int32(line.count), stdin) != nil {
     let length = strlen(line)
@@ -247,6 +249,16 @@ if Array(CommandLine.arguments.dropFirst()) == ["--session"] {
     if !ok { exit(1) }
   }
   exit(0)
+}
+
+if Array(CommandLine.arguments.dropFirst()) == ["--session"] {
+  initializeCaptureApp(prohibitActivation: true)
+  // Waiting on stdin or a ScreenCaptureKit completion must not block this AppKit process's main run loop.
+  DispatchQueue.global(qos: .userInitiated).async { serveCaptureSession() }
+  let keepAlive = Port()
+  RunLoop.main.add(keepAlive, forMode: .default)
+  RunLoop.main.run()
+  exit(1)
 }
 
 guard let request = parseArguments() else {

@@ -162,7 +162,7 @@ try {
   for (let screen = 0; screen < Number(count); screen++) {
     await testDisplay(screen, pid.trim());
   }
-  await testBackgroundDesktop({ root, tmp, baseId, launch, until, status, run });
+  await testBackgroundDesktop({ root, tmp, baseId, launch, until, status, run, closeOtherBackend: () => backend.close() });
 } finally {
   backend.close();
   for (const child of processes) child.kill();
