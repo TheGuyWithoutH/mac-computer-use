@@ -44,8 +44,16 @@ final class TestApp: NSObject, NSApplicationDelegate {
   var presses = 0
   var timer: Timer?
   var previous = Data()
+  var initialPointer: CGPoint?
+  var maxPointerTravel: CGFloat = 0
 
   func applicationDidFinishLaunching(_ notice: Notification) {
+    let menu = NSMenu()
+    let edit = NSMenu(title: "Edit")
+    let rootItem = menu.addItem(withTitle: "Edit", action: nil, keyEquivalent: "")
+    rootItem.submenu = edit
+    edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+    NSApp.mainMenu = menu
     window.title = "Mac Use acceptance"
     let screen = NSScreen.screens[Int(CommandLine.arguments[2])!]
     let x = CommandLine.arguments.contains("--foreground-witness") ? 630 : 80
@@ -77,11 +85,18 @@ final class TestApp: NSObject, NSApplicationDelegate {
     let overlay = windows.first { $0[kCGWindowOwnerPID as String] as? Int == helperPID }
     let frame = window.frame
     let quartzY = CGDisplayBounds(CGMainDisplayID()).height - frame.maxY
+    if let point = CGEvent(source: nil)?.location {
+      if let start = initialPointer {
+        maxPointerTravel = max(maxPointerTravel, hypot(point.x - start.x, point.y - start.y))
+      } else { initialPointer = point }
+    }
     let witness: [String: Any] = [
+      "pointerTravel": maxPointerTravel,
       "overlay": overlay?[kCGWindowBounds as String] as? [String: Any] ?? [:],
       "windowX": frame.minX, "windowY": quartzY, "width": frame.width, "height": frame.height,
       "front": NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "",
       "presses": presses, "text": field.stringValue, "drags": probe.drags,
+      "selection": field.currentEditor()?.selectedRange.length ?? -1,
       "scroll": scroll.contentView.bounds.origin.y, "probeX": probePoint.x, "probeY": window.frame.height - probePoint.y,
       "fieldX": fieldPoint.x, "fieldY": window.frame.height - fieldPoint.y,
     ]

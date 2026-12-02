@@ -114,6 +114,7 @@ async function testDisplay(screen, helperPID) {
   await until(target, s => s.scroll !== before.scroll && s.front === witness, "Scroll or focus restore failed");
   await act("drag", { from_x: pos.probeX, from_y: pos.probeY, to_x: pos.probeX + 28, to_y: pos.probeY + 10 });
   await until(target, s => s.drags > 0 && s.front === witness, "Drag or focus restore failed");
+  assert.ok((await target()).pointerTravel <= 1, "System pointer moved while the helper was acting");
   console.log("Passed all ten native tools on display " + (screen + 1) + ", including overlay placement, screenshot dimensions and target pixel, background presses, typing, scrolling, dragging and restored focus.");
   for (const child of processes.splice(0)) child.kill();
 }
