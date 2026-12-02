@@ -3,7 +3,7 @@
 ## 0.5.0 (unreleased)
 
 - Native snapshots batch Accessibility metadata and request bounded child lists. Large tables can show their visible rows and report omitted elements. Pass `max_elements` to `get_app_state` for a smaller snapshot. Element IDs and indices use the same traversal as actions. [Tool reference](./docs/tools.md)
-- A reproducible macOS benchmark measures fresh and warm snapshots, validates the Accessibility tree and PNG, and records stalls in a 10,000-row AppKit table. [Benchmark protocol](./benchmarks/macos/README.md)
+- A reproducible macOS benchmark measures fresh and warm snapshots, validates the Accessibility tree and PNG, and records stalls in a 10,000-row AppKit table. [Benchmark protocol](https://github.com/TheGuyWithoutH/mac-computer-use/blob/v0.5.0/benchmarks/macos/README.md)
 
 ## 0.4.0 (2 December 2026)
 
