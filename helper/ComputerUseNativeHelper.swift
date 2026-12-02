@@ -3000,28 +3000,39 @@ final class AttachedSheet {
   let pid: pid_t
   let window: AXUIElement
   let element: AXUIElement
-  private var observer: AXObserver?
+  private var observers: [AXObserver] = []
 
   init(entry: WindowEntry, window: AXUIElement, element: AXUIElement) {
     self.windowID = entry.windowID
     self.pid = entry.pid
     self.window = window
     self.element = element
-    var owner: pid_t = 0
-    guard AXUIElementGetPid(element, &owner) == .success else { return }
-    var created: AXObserver?
-    let status = AXObserverCreate(owner, { _, element, _, _ in
-      sheetPins.removeAll { CFEqual($0.element, element) }
-    }, &created)
-    if status == .success, let created,
-      AXObserverAddNotification(created, element, kAXUIElementDestroyedNotification as CFString, nil) == .success {
-      observer = created
-      CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(created), .defaultMode)
+    _ = observe(element, notification: kAXUIElementDestroyedNotification as CFString)
+    // AppKit can reuse a panel object. A new sheet presentation invalidates
+    // an earlier reference even if the accessibility provider reuses the node.
+    if !observe(window, notification: kAXSheetCreatedNotification as CFString) {
+      _ = observe(AXUIElementCreateApplication(entry.pid), notification: kAXSheetCreatedNotification as CFString)
     }
   }
 
+  private func observe(_ observed: AXUIElement, notification: CFString) -> Bool {
+    var owner: pid_t = 0
+    guard AXUIElementGetPid(observed, &owner) == .success else { return false }
+    var created: AXObserver?
+    let status = AXObserverCreate(owner, { observer, _, _, _ in
+      sheetPins.removeAll { pin in pin.observers.contains(where: { CFEqual($0, observer) }) }
+    }, &created)
+    guard status == .success, let created,
+      AXObserverAddNotification(created, observed, notification, nil) == .success else { return false }
+    observers.append(created)
+    CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(created), .defaultMode)
+    return true
+  }
+
   deinit {
-    if let observer { CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode) }
+    for observer in observers {
+      CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
+    }
   }
 
   var payload: SheetPayload {
@@ -3149,8 +3160,9 @@ func applyWindowAction(_ request: Request, target: ExactWindowTarget, background
 
   let previous = backgroundOnly ? nil : frontmostPID().flatMap(NSRunningApplication.init(processIdentifier:))
   var restore = true
+  var attempted = false
   defer {
-    if restore, let previous, previous.processIdentifier != target.app.processIdentifier,
+    if attempted, restore, let previous, previous.processIdentifier != target.app.processIdentifier,
       frontmostPID() == target.app.processIdentifier { _ = activateForInput(previous) }
   }
   let status: AXError
@@ -3180,6 +3192,7 @@ func applyWindowAction(_ request: Request, target: ExactWindowTarget, background
     status = AXUIElementPerformAction(element, action as CFString)
   default: throw WindowTargetError("unsupported_action", "This operation cannot verify a window-specific recipient.")
   }
+  attempted = true
   guard status == .success else {
     let unsupported = status == .attributeUnsupported || status == .actionUnsupported || status == .notImplemented
     throw WindowTargetError(unsupported ? (backgroundOnly ? "requires_foreground" : "unsupported_action") : "accessibility_error",

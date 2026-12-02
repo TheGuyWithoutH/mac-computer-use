@@ -1,0 +1,49 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { readFile } from "node:fs/promises";
+import test from "node:test";
+
+test("exact AX/CG window matching rejects ambiguous siblings, stale refs and malformed IDs", {
+  skip: process.platform !== "darwin",
+}, async () => {
+  const helper = await readFile(new URL("../helper/ComputerUseNativeHelper.swift", import.meta.url), "utf8");
+  const fixture = String.raw`
+let b = BoundsPayload(x: 100, y: 120, width: 400, height: 300)
+func window(_ id: CGWindowID, _ title: String?, dx: CGFloat = 0) -> WindowEntry {
+  WindowEntry(pid: 12, windowID: id, ownerName: "Fixture", title: title,
+    bounds: CGRect(x: b.x + dx, y: b.y, width: b.width, height: b.height))
+}
+let a = window(11, "A"), documentB = window(12, "B"), twin = window(13, "B")
+let axA = AXWindowGeometry(bounds: b, title: "A"), axB = AXWindowGeometry(bounds: b, title: "B")
+let anonymous = AXWindowGeometry(bounds: b, title: nil)
+let matched = try exactAXWindowIndex(entry: documentB, siblings: [a, documentB], windows: [axA, axB])
+precondition(matched == 1)
+func ambiguous(_ entry: WindowEntry, _ siblings: [WindowEntry], _ windows: [AXWindowGeometry]) -> Bool {
+  do { _ = try exactAXWindowIndex(entry: entry, siblings: siblings, windows: windows); return false }
+  catch let error as WindowTargetError { return error.code == "ambiguous_window" } catch { return false }
+}
+precondition(ambiguous(documentB, [a, documentB], [axA]))
+precondition(ambiguous(documentB, [documentB], [axB, axB]))
+precondition(ambiguous(documentB, [documentB, twin], [axB]))
+precondition(ambiguous(documentB, [a, documentB], [anonymous]))
+precondition(ambiguous(window(12, "B", dx: 5), [documentB], [axB]))
+func scoped(_ method: String, _ p: [String: JSONValue]) -> String? {
+  windowRequestResult(Request(id: "1", method: method, params: p))?.error?.code
+}
+for id in [JSONValue.bool(true), .number(0), .number(-1), .number(3.5), .number(4_294_967_296), .string("12")] {
+  precondition(scoped("get_app_state", ["app": .string("fixture"), "window_id": id]) == "window_not_found")
+}
+precondition(scoped("get_app_state", ["app": .string("fixture"), "sheet_ref": .string("old")]) == "window_not_found")
+precondition(scoped("click", ["app": .string("fixture"), "window_id": .number(12), "sheet_ref": .null]) == "stale_sheet")
+precondition(scoped("click", ["window_id": .number(12), "background_only": .bool(true)]) == "requires_foreground")
+precondition(scoped("get_app_state", ["app": .string("fixture")]) == nil)
+print("passed")
+exit(0)
+`;
+  const result = spawnSync("xcrun", ["swift", "-"], {
+    input: fixture + helper, encoding: "utf8", timeout: 180_000,
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim(), "passed");
+});
