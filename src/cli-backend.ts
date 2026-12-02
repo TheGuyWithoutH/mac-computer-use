@@ -87,6 +87,9 @@ export class CliComputerUseBackend implements ComputerUseBackend {
   async getAppState(params: GetAppStateParams): Promise<ComputerUseSuccessResult | ComputerUseErrorResult> {
     const refusal = this.targetingError("get_app_state", params);
     if (refusal) return refusal;
+    if (params.max_elements !== undefined) {
+      return createErrorResult("get_app_state", "unsupported_action", "An Accessibility element limit requires the native backend.");
+    }
     const app = await resolveRunningApp(params.app);
     if (!app) {
       return createErrorResult("get_app_state", "app_not_found", `appNotFound("${params.app}")`);

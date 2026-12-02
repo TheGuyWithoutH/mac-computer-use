@@ -1447,18 +1447,91 @@ func axFocusedElement(for app: NSRunningApplication) -> AXUIElement? {
   return nil
 }
 
+// Values belong to one visit in one AX traversal. The same sample determines
+// presentation, semantic identity and the emitted payload for that node.
+final class AXPresentationNode {
+  let element: AXUIElement
+  private(set) var readable = true
+  private static let names: [String] = [
+    kAXRoleAttribute, kAXSubroleAttribute, kAXRoleDescriptionAttribute, kAXIdentifierAttribute,
+    kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute, kAXHelpAttribute,
+    kAXEnabledAttribute, kAXFocusedAttribute, kAXPositionAttribute, kAXSizeAttribute
+  ]
+  private static let attributes = names as CFArray
+  private var values: [String: AnyObject] = [:]
+  lazy var actions = axActions(element)
+
+  init(_ element: AXUIElement) {
+    self.element = element
+    var output: CFArray?
+    let status = AXUIElementCopyMultipleAttributeValues(element, Self.attributes, [], &output)
+    if status == .success, let array = output as? [AnyObject], array.count == Self.names.count {
+      for (name, value) in zip(Self.names, array) {
+        let type = CFGetTypeID(value)
+        if type == CFNullGetTypeID() { continue }
+        if type == AXValueGetTypeID(), AXValueGetType(unsafeBitCast(value, to: AXValue.self)) == .axError { continue }
+        values[name] = value
+      }
+    } else if status == .notImplemented {
+      // Some providers implement individual attributes but not the batch call.
+      for name in Self.names { values[name] = axValue(element, name) }
+    } else {
+      readable = false
+    }
+  }
+
+  func string(_ attribute: String) -> String? { values[attribute] as? String }
+  func flag(_ attribute: String) -> Bool? { values[attribute] as? Bool }
+  var value: CFTypeRef? { values[kAXValueAttribute as String] }
+  var role: String? { string(kAXRoleAttribute as String) }
+
+  var bounds: BoundsPayload? {
+    guard let p = values[kAXPositionAttribute as String], let s = values[kAXSizeAttribute as String],
+      CFGetTypeID(p) == AXValueGetTypeID(), CFGetTypeID(s) == AXValueGetTypeID() else { return nil }
+    var point = CGPoint.zero
+    var size = CGSize.zero
+    guard AXValueGetValue(unsafeBitCast(p, to: AXValue.self), .cgPoint, &point),
+      AXValueGetValue(unsafeBitCast(s, to: AXValue.self), .cgSize, &size) else { return nil }
+    return BoundsPayload(x: point.x, y: point.y, width: size.width, height: size.height)
+  }
+}
+
+struct AXChildPage {
+  var elements: [AXUIElement] = []
+  var earlierColumns = Set<Int>()
+  var truncated = false
+  var unreadable = false
+}
+
+// One lookahead distinguishes a complete list from a truncated one. Never copy
+// an entire rows/children array just to count it or throw most of it away.
+func axChildPage(_ element: AXUIElement, _ attribute: String = kAXChildrenAttribute as String,
+                 start: Int = 0, limit: Int) -> AXChildPage {
+  guard limit > 0 else { return AXChildPage() }
+  var values: CFArray?
+  let status = AXUIElementCopyAttributeValues(element, attribute as CFString, start, limit + 1, &values)
+  guard status == .success, let list = values as? [AnyObject] else {
+    return AXChildPage(unreadable: status == .cannotComplete || status == .invalidUIElement || status == .notImplemented)
+  }
+  let children = list.prefix(limit).compactMap { value -> AXUIElement? in
+    guard CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+    return unsafeBitCast(value, to: AXUIElement.self)
+  }
+  return AXChildPage(elements: children, truncated: list.count > limit)
+}
+
 func snapshotText(_ raw: String?) -> String? {
   guard let raw else { return nil }
   let words = raw.split(whereSeparator: { $0.isWhitespace })
   return words.isEmpty ? nil : words.joined(separator: " ")
 }
 
-func displayRoleName(_ element: AXUIElement, role: String?) -> String {
-  if let label = snapshotText(axString(element, kAXRoleDescriptionAttribute as String)) {
+func displayRoleName(_ element: AXPresentationNode, role: String?) -> String {
+  if let label = snapshotText(element.string(kAXRoleDescriptionAttribute as String)) {
     return label
   }
   guard let role else { return "element" }
-  let subrole = axString(element, kAXSubroleAttribute as String).map { NSAccessibility.Subrole(rawValue: $0) }
+  let subrole = element.string(kAXSubroleAttribute as String).map { NSAccessibility.Subrole(rawValue: $0) }
   if let label = snapshotText(NSAccessibility.Role(rawValue: role).description(with: subrole)) {
     return label
   }
@@ -1490,13 +1563,13 @@ func displayActionName(_ action: String) -> String? {
   }
 }
 
-func hasMeaningfulPresentationMetadata(_ element: AXUIElement) -> Bool {
-  let title = axString(element, kAXTitleAttribute as String)
-  let description = axString(element, kAXDescriptionAttribute as String)
-  let help = axString(element, kAXHelpAttribute as String)
-  let value = formattedAXValue(axValue(element, kAXValueAttribute as String))
-  let identifier = axString(element, kAXIdentifierAttribute as String)
-  let focused = axBool(element, kAXFocusedAttribute as String) == true
+func hasMeaningfulPresentationMetadata(_ element: AXPresentationNode) -> Bool {
+  let title = element.string(kAXTitleAttribute as String)
+  let description = element.string(kAXDescriptionAttribute as String)
+  let help = element.string(kAXHelpAttribute as String)
+  let value = formattedAXValue(element.value)
+  let identifier = element.string(kAXIdentifierAttribute as String)
+  let focused = element.flag(kAXFocusedAttribute as String) == true
 
   if !(title?.isEmpty ?? true) || !(description?.isEmpty ?? true) || !(help?.isEmpty ?? true) || !(value?.isEmpty ?? true) || focused {
     return true
@@ -1519,8 +1592,8 @@ func hasMeaningfulPresentationMetadata(_ element: AXUIElement) -> Bool {
   return true
 }
 
-func hasMeaningfulSecondaryAction(_ element: AXUIElement) -> Bool {
-  axActions(element).contains { action in
+func hasMeaningfulSecondaryAction(_ element: AXPresentationNode) -> Bool {
+  element.actions.contains { action in
     switch action {
     case kAXShowMenuAction, kAXRaiseAction:
       return false
@@ -1602,25 +1675,25 @@ func semanticIDComponent(from rawValue: String?) -> String? {
   return component.isEmpty ? nil : component
 }
 
-func baseSemanticID(for element: AXUIElement) -> String {
-  let role = axString(element, kAXRoleAttribute as String) ?? "AXElement"
+func baseSemanticID(for element: AXPresentationNode) -> String {
+  let role = element.string(kAXRoleAttribute as String) ?? "AXElement"
   if role == kAXWindowRole {
     return "main"
   }
 
-  if let component = semanticIDComponent(from: axString(element, kAXIdentifierAttribute as String)) {
+  if let component = semanticIDComponent(from: element.string(kAXIdentifierAttribute as String)) {
     return component
   }
-  if let component = semanticIDComponent(from: axString(element, kAXDescriptionAttribute as String)) {
+  if let component = semanticIDComponent(from: element.string(kAXDescriptionAttribute as String)) {
     return component
   }
-  if let component = semanticIDComponent(from: axString(element, kAXTitleAttribute as String)) {
+  if let component = semanticIDComponent(from: element.string(kAXTitleAttribute as String)) {
     return component
   }
-  if let component = semanticIDComponent(from: axString(element, kAXHelpAttribute as String)) {
+  if let component = semanticIDComponent(from: element.string(kAXHelpAttribute as String)) {
     return component
   }
-  if let value = axValue(element, kAXValueAttribute as String) as? String,
+  if let value = element.value as? String,
     let component = semanticIDComponent(from: value),
     !component.isEmpty
   {
@@ -1630,7 +1703,7 @@ func baseSemanticID(for element: AXUIElement) -> String {
   return semanticIDComponent(from: role.replacingOccurrences(of: "AX", with: "")) ?? "Element"
 }
 
-func nextSemanticID(for element: AXUIElement, usedIDs: inout [String: Int]) -> String {
+func nextSemanticID(for element: AXPresentationNode, usedIDs: inout [String: Int]) -> String {
   let base = baseSemanticID(for: element)
   let key = base.lowercased()
   let nextCount = (usedIDs[key] ?? 0) + 1
@@ -1638,9 +1711,8 @@ func nextSemanticID(for element: AXUIElement, usedIDs: inout [String: Int]) -> S
   return nextCount == 1 ? base : "\(base)\(nextCount)"
 }
 
-func shouldPresentElement(_ element: AXUIElement) -> Bool {
-  let role = axString(element, kAXRoleAttribute as String) ?? ""
-  let childCount = axChildren(element).count
+func shouldPresentElement(_ element: AXPresentationNode, childCount: Int) -> Bool {
+  let role = element.string(kAXRoleAttribute as String) ?? ""
 
   if role == kAXGroupRole {
     if !hasMeaningfulPresentationMetadata(element) && !hasMeaningfulSecondaryAction(element) {
@@ -1697,10 +1769,7 @@ func isSheetCollection(_ role: String?) -> Bool {
 
 func earlierColumnChildren(_ collection: AXUIElement) -> [AXUIElement] {
   func page(_ attribute: String, _ limit: Int) -> [AXUIElement] {
-    var values: CFArray?
-    guard AXUIElementCopyAttributeValues(collection, attribute as CFString, 0, limit, &values) == .success,
-      let list = values as? [AnyObject] else { return [] }
-    return list.compactMap { CFGetTypeID($0) == AXUIElementGetTypeID() ? unsafeBitCast($0, to: AXUIElement.self) : nil }
+    axChildPage(collection, attribute, limit: limit).elements
   }
   var result: [AXUIElement] = []
   func add(_ child: AXUIElement) {
@@ -1714,9 +1783,14 @@ func earlierColumnChildren(_ collection: AXUIElement) -> [AXUIElement] {
   if visible.isEmpty { visible = page(kAXChildrenAttribute as String, 16) }
   let controls: Set<String> = [kAXScrollBarRole as String, kAXButtonRole as String, kAXMenuButtonRole as String,
                                kAXPopUpButtonRole as String, "AXColumnHeader", "AXHeader"]
+  let attributes = [kAXSelectedAttribute, kAXRoleAttribute] as CFArray
   for child in visible {
-    if axBool(child, kAXSelectedAttribute as String) == true || controls.contains(axString(child, kAXRoleAttribute as String) ?? "") {
-      add(child)
+    var output: CFArray?
+    let status = AXUIElementCopyMultipleAttributeValues(child, attributes, [], &output)
+    if status == .success, let values = output as? [AnyObject], values.count == 2 {
+      if values[0] as? Bool == true || controls.contains(values[1] as? String ?? "") { add(child) }
+    } else if status == .notImplemented {
+      if axBool(child, kAXSelectedAttribute as String) == true || controls.contains(axString(child, kAXRoleAttribute as String) ?? "") { add(child) }
     }
   }
   for attribute in [kAXHeaderAttribute, kAXVerticalScrollBarAttribute, kAXHorizontalScrollBarAttribute] {
@@ -1728,27 +1802,60 @@ func earlierColumnChildren(_ collection: AXUIElement) -> [AXUIElement] {
   return result
 }
 
-func sheetChildren(of element: AXUIElement, role: String?, inColumnBrowser: Bool,
-                   earlierColumn: Bool) -> [(element: AXUIElement, earlierColumn: Bool)] {
-  if isSheetCollection(role) {
-    if earlierColumn { return earlierColumnChildren(element).map { ($0, false) } }
-    let visible = axElementArray(element, kAXVisibleChildrenAttribute as String)
-    if !visible.isEmpty { return visible.map { ($0, false) } }
+// Replace only entries identified by the provider's AXRows relation. The
+// bounded children prefix retains its non-row controls and their relative order.
+func visibleTableChildren(_ table: AXUIElement, prefix: [AXUIElement], limit: Int) -> [AXUIElement]? {
+  let rows = axChildPage(table, kAXRowsAttribute as String, limit: limit).elements
+  guard !rows.isEmpty else { return nil }
+  let sampledRows = Set(rows)
+  let sampledChildren = Set(prefix)
+  let isRow = prefix.map(sampledRows.contains)
+  guard isRow.contains(true) else { return nil }
+  let visible = axChildPage(table, kAXVisibleRowsAttribute as String, limit: limit).elements
+  guard !visible.isEmpty, Set(visible).count == visible.count else { return nil }
+  // A provider can expose row proxies outside its immediate AXChildren.
+  // Insert a new row only when its AX parent confirms this exact table.
+  func isDirectChild(_ item: AXUIElement) -> Bool {
+    guard let parent = axValue(item, kAXParentAttribute as String),
+      CFGetTypeID(parent) == AXUIElementGetTypeID() else { return false }
+    return CFEqual(parent, table)
   }
-  return orderedSheetChildren(parent: role, inColumnBrowser: inColumnBrowser, children: axChildren(element)) {
-    axString($0, kAXRoleAttribute as String)
+  guard visible.allSatisfy({ row in
+    if sampledChildren.contains(row) { return sampledRows.contains(row) }
+    return isDirectChild(row)
+  }) else { return nil }
+  // Some tables place their header after every row. AXHeader exposes it without
+  // enumerating the offscreen rows. Keep only a confirmed direct child.
+  let availableRowSlots = limit - isRow.filter { !$0 }.count
+  var header: AXUIElement?
+  if availableRowSlots > 1, let value = axValue(table, kAXHeaderAttribute as String),
+    CFGetTypeID(value) == AXUIElementGetTypeID() {
+    let candidate = unsafeBitCast(value, to: AXUIElement.self)
+    if !sampledChildren.contains(candidate), !visible.contains(candidate), isDirectChild(candidate) { header = candidate }
   }
+  let room = availableRowSlots - (header == nil ? 0 : 1)
+  var result: [AXUIElement] = []
+  var emittedRows = false
+  for (child, row) in zip(prefix, isRow) {
+    if !row { result.append(child) }
+    else if !emittedRows {
+      result.append(contentsOf: visible.prefix(room))
+      emittedRows = true
+    }
+  }
+  if let header { result.append(header) }
+  return result
 }
 
 // A sheet can nest its confirmation buttons beside an arbitrarily large file
 // browser. Visit its shallow controls before traversing any deep subtree.
-func traverseAXTree<Node>(root: Node, shallowDepth: Int?, isFull: () -> Bool, visit: (Node) -> [Node]) {
+func traverseAXTree<Node>(root: Node, shallowDepth: Int?, maxDeferred: Int = .max, isFull: () -> Bool, visit: (Node) -> [Node]) {
   var deferred: [Node] = []
   func walk(_ node: Node, depth: Int, shallow: Bool) {
     guard !isFull() else { return }
     let children = visit(node)
     if shallow && depth == shallowDepth {
-      deferred.append(contentsOf: children)
+      deferred.append(contentsOf: children.prefix(maxDeferred - deferred.count))
     } else {
       for child in children {
         if isFull() { break }
@@ -1763,61 +1870,134 @@ func traverseAXTree<Node>(root: Node, shallowDepth: Int?, isFull: () -> Bool, vi
   }
 }
 
+func presentationChildren(_ node: AXPresentationNode, inSheet: Bool, inColumnBrowser: Bool, compactColumn: Bool, limit: Int) -> AXChildPage {
+  let role = node.role
+  let collection = isSheetCollection(role)
+  if compactColumn {
+    let selected = earlierColumnChildren(node.element)
+    return AXChildPage(elements: Array(selected.prefix(limit)), truncated: selected.count > limit)
+  }
+  if inSheet && collection {
+    let visible = axChildPage(node.element, kAXVisibleChildrenAttribute as String, limit: limit)
+    if !visible.elements.isEmpty { return visible }
+  }
+  var page = axChildPage(node.element, limit: limit)
+  if inSheet {
+    if page.truncated && (role == kAXBrowserRole as String || (inColumnBrowser && role == kAXScrollAreaRole as String)) {
+      // The current directory is the last column. Include the tail, but keep
+      // the start of ordinary non-column lists inside the same browser.
+      var count = 0
+      if AXUIElementGetAttributeValueCount(node.element, kAXChildrenAttribute as CFString, &count) == .success, count > limit {
+        let tailStart = count - limit
+        let tail = axChildPage(node.element, start: tailStart, limit: limit)
+        if !tail.elements.isEmpty {
+          page.elements = Array(page.elements.prefix(min(tailStart, page.elements.count))) + tail.elements
+        }
+      }
+    }
+    let ordered = orderedSheetChildren(parent: role, inColumnBrowser: inColumnBrowser, children: page.elements) {
+      axString($0, kAXRoleAttribute as String)
+    }
+    let retained = ordered.prefix(limit)
+    page.elements = retained.map(\.element)
+    page.earlierColumns = Set(retained.enumerated().compactMap { $0.element.earlierColumn ? $0.offset : nil })
+  } else if collection && page.truncated,
+    let visible = visibleTableChildren(node.element, prefix: page.elements, limit: limit) {
+    page.elements = visible
+  }
+  return page
+}
+
+struct AXTraversalResult {
+  var warnings: [String] = []
+  var providerFailed = false
+}
+
 func walkPresentedAXTree(
   root: AXUIElement,
   maxDepth: Int = 12,
   maxPresentedElements: Int = 400,
   maxChildrenPerNode: Int = 120,
-  visitor: (_ element: AXUIElement, _ index: String, _ semanticID: String, _ depth: Int, _ ancestors: [AXUIElement]) -> Void
-) -> [String] {
+  maxVisitedElements: Int = 1600,
+  visitor: (_ node: AXPresentationNode, _ index: String, _ semanticID: String, _ depth: Int, _ ancestors: [AXUIElement]) -> Bool
+) -> AXTraversalResult {
   var nextIndex = 0
+  var visited = 0
+  var stopped = false
   var usedIDs: [String: Int] = [:]
-  var warnings: [String] = []
-  let isSheet = axString(root, kAXRoleAttribute as String) == kAXSheetRole as String
+  var result = AXTraversalResult()
+  let rootNode = AXPresentationNode(root)
+  let isSheet = rootNode.role == kAXSheetRole as String
   typealias Node = (element: AXUIElement, ancestors: [AXUIElement], presentedDepth: Int, inColumnBrowser: Bool, earlierColumn: Bool)
   let first: Node = (root, [], 0, false, false)
 
-  traverseAXTree(root: first, shallowDepth: isSheet ? 3 : nil, isFull: { nextIndex >= maxPresentedElements }) { node in
-    let element = node.element
-    let role = isSheet ? axString(element, kAXRoleAttribute as String) : nil
-    let compact = node.earlierColumn && isSheetCollection(role)
-    // Collections are always presented. Avoid an unbounded child-count query
-    // on the directory whose contents we deliberately leave collapsed.
-    let present = compact || shouldPresentElement(element)
-    let currentDepth = present ? node.presentedDepth : max(node.presentedDepth - 1, 0)
-    if present {
-      let index = "\(nextIndex)"
-      nextIndex += 1
-      let semanticID = nextSemanticID(for: element, usedIDs: &usedIDs)
-      visitor(element, index, semanticID, currentDepth, node.ancestors)
+  func warn(_ warning: String) {
+    if !result.warnings.contains(warning) { result.warnings.append(warning) }
+  }
+
+  func isFull() -> Bool {
+    if stopped || result.providerFailed { return true }
+    if nextIndex >= maxPresentedElements {
+      warn("Accessibility tree truncated at its limit of \(maxPresentedElements) presented elements.")
+      return true
     }
-    guard node.ancestors.count < maxDepth, nextIndex < maxPresentedElements else { return [] }
-    let inBrowser = node.inColumnBrowser || role == kAXBrowserRole as String
-    let children = isSheet ? sheetChildren(of: element, role: role, inColumnBrowser: inBrowser, earlierColumn: compact)
-      : axChildren(element).map { (element: $0, earlierColumn: false) }
+    if visited >= maxVisitedElements {
+      warn("Accessibility tree truncated after visiting \(maxVisitedElements) nodes, including hidden groups.")
+      return true
+    }
+    return false
+  }
+
+  traverseAXTree(root: first, shallowDepth: isSheet ? 3 : nil, maxDeferred: maxVisitedElements, isFull: isFull) { path in
+    visited += 1
+    let node = path.ancestors.isEmpty ? rootNode : AXPresentationNode(path.element)
+    guard node.readable else {
+      result.providerFailed = true
+      warn("Accessibility traversal stopped because node metadata could not be read.")
+      return []
+    }
+    let inBrowser = path.inColumnBrowser || node.role == kAXBrowserRole as String
+    let compact = path.earlierColumn && isSheetCollection(node.role)
+    let page = presentationChildren(node, inSheet: isSheet, inColumnBrowser: inBrowser, compactColumn: compact, limit: maxChildrenPerNode)
     if compact {
       let message = "Earlier file-picker columns are truncated to their selected path items and navigation controls."
-      if !warnings.contains(message) { warnings.insert(message, at: 0) }
+      if !result.warnings.contains(message) { result.warnings.insert(message, at: 0) }
     }
-    if children.count > maxChildrenPerNode {
-      warnings.append("Accessibility tree truncated for large child lists.")
+    if page.truncated { warn("Accessibility tree truncated for large child lists.") }
+    if page.unreadable {
+      result.providerFailed = true
+      warn("Accessibility traversal stopped because a child list could not be read.")
     }
-    let ancestors = node.ancestors + [element]
-    return children.prefix(maxChildrenPerNode).map {
-      ($0.element, ancestors, currentDepth + 1, inBrowser, $0.earlierColumn || (node.earlierColumn && !compact))
+    let present = shouldPresentElement(node, childCount: page.elements.count)
+    let currentDepth = present ? path.presentedDepth : max(path.presentedDepth - 1, 0)
+    if present {
+      let index = String(nextIndex)
+      nextIndex += 1
+      let id = nextSemanticID(for: node, usedIDs: &usedIDs)
+      if !visitor(node, index, id, currentDepth, path.ancestors) { stopped = true }
+    }
+    guard !page.elements.isEmpty, !isFull() else { return [] }
+    guard path.ancestors.count < maxDepth else {
+      warn("Accessibility tree truncated at its depth limit.")
+      return []
+    }
+    let ancestors = path.ancestors + [node.element]
+    return page.elements.enumerated().compactMap { index, child in
+      if ancestors.contains(where: { CFEqual($0, child) }) {
+        warn("Accessibility tree truncated a cyclic child reference.")
+        return nil
+      }
+      return (child, ancestors, currentDepth + 1, inBrowser, page.earlierColumns.contains(index) || (path.earlierColumn && !compact))
     }
   }
-  if nextIndex >= maxPresentedElements {
-    warnings.append("Accessibility tree reached its limit of \(maxPresentedElements) presented elements.")
-  }
-  return warnings
+  return result
 }
 
-func buildAXSnapshot(root: AXUIElement) -> AXSnapshotData {
+func buildAXSnapshot(root: AXUIElement, maxElements: Int = 400) -> AXSnapshotData {
   var elements: [ElementPayload] = []
   var lines: [String] = []
-  let warnings = walkPresentedAXTree(root: root) { element, index, semanticID, depth, _ in
-    let value = axValue(element, kAXValueAttribute as String)
+  let traversal = walkPresentedAXTree(root: root, maxPresentedElements: maxElements) { element, index, semanticID, depth, _ in
+    let value = element.value
     let normalizedValue: JSONValue?
     if let stringValue = value as? String {
       normalizedValue = .string(stringValue)
@@ -1829,37 +2009,38 @@ func buildAXSnapshot(root: AXUIElement) -> AXSnapshotData {
       normalizedValue = nil
     }
 
-    let actions = axActions(element)
+    let actions = element.actions
     let payload = ElementPayload(
       index: index,
       id: semanticID,
-      role: axString(element, kAXRoleAttribute as String),
-      title: axString(element, kAXTitleAttribute as String),
-      description: axString(element, kAXDescriptionAttribute as String),
+      role: element.string(kAXRoleAttribute as String),
+      title: element.string(kAXTitleAttribute as String),
+      description: element.string(kAXDescriptionAttribute as String),
       value: normalizedValue,
-      help: axString(element, kAXHelpAttribute as String),
-      enabled: axBool(element, kAXEnabledAttribute as String),
-      focused: axBool(element, kAXFocusedAttribute as String),
-      settable: axIsSettable(element, kAXValueAttribute as String),
+      help: element.string(kAXHelpAttribute as String),
+      enabled: element.flag(kAXEnabledAttribute as String),
+      focused: element.flag(kAXFocusedAttribute as String),
+      settable: axIsSettable(element.element, kAXValueAttribute as String),
       actions: actions.isEmpty ? nil : actions,
-      bounds: axBounds(element)
+      bounds: element.bounds
     )
     elements.append(payload)
     let label = displayRoleName(element, role: payload.role)
     let summary = axElementSummary(payload, roleLabel: label, value: formattedAXValue(value))
     lines.append("\(String(repeating: "\t", count: depth))\(index) \(summary)")
+    return true
   }
 
   if lines.isEmpty {
     let snapshot = AXSnapshotData(
       treeText: "",
       elements: elements,
-      warnings: warnings + ["Accessibility tree extraction returned no visible elements."]
+      warnings: traversal.warnings + ["Accessibility tree extraction returned no visible elements."]
     )
     return snapshot
   }
 
-  let snapshot = AXSnapshotData(treeText: lines.joined(separator: "\n"), elements: elements, warnings: warnings)
+  let snapshot = AXSnapshotData(treeText: lines.joined(separator: "\n"), elements: elements, warnings: traversal.warnings)
   return snapshot
 }
 
@@ -1882,13 +2063,15 @@ func axPathByIndex(root: AXUIElement, index targetIndex: String) -> [AXUIElement
   // All-digit references are traversal indices, including when an app labels a button "1".
   let isIndex = !targetIndex.isEmpty && targetIndex.allSatisfy { "0123456789".contains($0) }
   guard let limit = lookupPresentationLimit(targetIndex) else { return nil }
-  _ = walkPresentedAXTree(root: root, maxPresentedElements: limit) { element, index, semanticID, _, ancestors in
+  let traversal = walkPresentedAXTree(root: root, maxPresentedElements: limit) { element, index, semanticID, _, ancestors in
     if (isIndex ? index : semanticID) == targetIndex {
       ambiguous = found != nil
-      found = ancestors + [element]
+      found = ancestors + [element.element]
+      if isIndex { return false }
     }
+    return true
   }
-  return ambiguous ? nil : found
+  return ambiguous || traversal.providerFailed ? nil : found
 }
 
 func centerPoint(for bounds: BoundsPayload) -> CGPoint? {
@@ -1899,17 +2082,17 @@ func centerPoint(for bounds: BoundsPayload) -> CGPoint? {
 }
 
 func axBoundsForInteraction(_ element: AXUIElement) -> BoundsPayload? {
-  if let bounds = axBounds(element), bounds.width > 0, bounds.height > 0 {
-    return bounds
-  }
-
-  for child in axChildren(element).prefix(20) {
-    if let bounds = axBoundsForInteraction(child) {
-      return bounds
+  var remaining = 400
+  func find(_ node: AXUIElement, depth: Int) -> BoundsPayload? {
+    guard remaining > 0, depth <= 12 else { return nil }
+    remaining -= 1
+    if let bounds = axBounds(node), bounds.width > 0, bounds.height > 0 { return bounds }
+    for child in axChildPage(node, limit: min(20, remaining)).elements {
+      if let bounds = find(child, depth: depth + 1) { return bounds }
     }
+    return nil
   }
-
-  return nil
+  return find(element, depth: 0)
 }
 
 func resolveElementTarget(
@@ -1964,6 +2147,7 @@ func preferredKeyboardFocusElement(for app: NSRunningApplication) -> AXUIElement
 
   let root = axRootElement(for: app)
   var candidate: AXUIElement?
+  var visited = 0
 
   func score(_ element: AXUIElement) -> Int {
     let role = axString(element, kAXRoleAttribute as String) ?? ""
@@ -1984,16 +2168,17 @@ func preferredKeyboardFocusElement(for app: NSRunningApplication) -> AXUIElement
   }
 
   func walk(_ element: AXUIElement, depth: Int) {
-    if candidate != nil || depth > 8 {
+    if candidate != nil || depth > 8 || visited >= 400 {
       return
     }
 
+    visited += 1
     if score(element) >= 5, axBounds(element) != nil {
       candidate = element
       return
     }
 
-    for child in axChildren(element).prefix(40) {
+    for child in axChildPage(element, limit: min(40, 400 - visited)).elements {
       walk(child, depth: depth + 1)
       if candidate != nil {
         return
@@ -2038,11 +2223,11 @@ func revealInteractionPoint(_ point: CGPoint) {
   RunLoop.current.run(until: Date().addingTimeInterval(Double(revealSettleDelayMicros) / 1_000_000))
 }
 
-func getAppStateResult(appRef: String, backgroundOnly: Bool = false) -> ResultPayload {
+func getAppStateResult(appRef: String, backgroundOnly: Bool = false, maxElements: Int = 400) -> ResultPayload {
   let app = resolveApp(appRef)
   var entry = app.flatMap { windowInfo(for: $0.processIdentifier) }
   if entry == nil && (app == nil || !backgroundOnly) { entry = resolveWindowEntry(appRef) }
-  return getAppStateResult(appRef: appRef, resolvedApp: app, resolvedEntry: entry, backgroundOnly: backgroundOnly)
+  return getAppStateResult(appRef: appRef, resolvedApp: app, resolvedEntry: entry, backgroundOnly: backgroundOnly, maxElements: maxElements)
 }
 
 func getAppStateResult(
@@ -2052,7 +2237,8 @@ func getAppStateResult(
   backgroundOnly: Bool = false,
   exactWindow: AXUIElement? = nil,
   sheet: AXUIElement? = nil,
-  sheets: [SheetPayload]? = nil
+  sheets: [SheetPayload]? = nil,
+  maxElements: Int = 400
 ) -> ResultPayload {
   guard let pid = resolvedEntry?.pid ?? (backgroundOnly ? resolvedApp?.processIdentifier : nil) else {
     return makeErrorResult(toolName: "get_app_state", code: "app_not_found", message: "appNotFound(\"\(appRef)\")")
@@ -2067,7 +2253,7 @@ func getAppStateResult(
   let bundleId = app?.bundleIdentifier ?? appRef
   let appName = app?.localizedName ?? resolvedEntry?.ownerName ?? appRef
   let screenshot = capture?.image
-  let axSnapshot = (sheet ?? exactWindow ?? app.map(axRootElement(for:))).map { buildAXSnapshot(root: $0) }
+  let axSnapshot = (sheet ?? exactWindow ?? app.map(axRootElement(for:))).map { buildAXSnapshot(root: $0, maxElements: maxElements) }
   let bodyText = axSnapshot?.treeText ?? ""
   let treeText = bodyText.isEmpty
     ? "App=\(bundleId) (pid \(pid))\nWindow: \"\(title ?? "<unknown>")\", App: \(appName)."
@@ -2082,9 +2268,7 @@ func getAppStateResult(
       windowId: resolvedEntry?.windowID, sheets: sheets),
     artifacts: screenshot,
     data: nil,
-    warnings: [
-      axSnapshot == nil ? "Accessibility tree extraction is unavailable for this app instance." : nil,
-      axSnapshot?.warnings.first,
+    warnings: (axSnapshot?.warnings ?? ["Accessibility tree extraction is unavailable for this app instance."]) + [
       sheet != nil ? "This snapshot contains the attached sheet’s Accessibility tree." : capture?.warning ?? (screenshot == nil ? "Window capture was unavailable. Check Screen Recording with check_permissions and make sure the target window is visible." : nil)
     ].compactMap { $0 },
     meta: MetaPayload(observedShape: "state+image", rawText: rawText),
@@ -2997,7 +3181,7 @@ func focusBeforeRequest(_ request: Request) -> (previous: NSRunningApplication, 
 }
 
 // Route strict requests before focus bookkeeping, which may reactivate the previous app.
-func backgroundOnlyResult(_ request: Request) -> ResultPayload? {
+func backgroundOnlyResult(_ request: Request, maxElements: Int = 400) -> ResultPayload? {
   guard let flag = request.params["background_only"] else { return nil }
   guard case .bool(let enabled) = flag else {
     return makeErrorResult(toolName: request.method, code: "unsupported_action", message: "background_only must be a Boolean.")
@@ -3010,7 +3194,7 @@ func backgroundOnlyResult(_ request: Request) -> ResultPayload? {
     guard case .string(let ref)? = request.params["app"] else {
       return makeErrorResult(toolName: request.method, code: "internal_error", message: "Missing app parameter")
     }
-    return getAppStateResult(appRef: ref, backgroundOnly: true)
+    return getAppStateResult(appRef: ref, backgroundOnly: true, maxElements: maxElements)
   case "set_value": return setValueResult(params: request.params, backgroundOnly: true)
   default:
     return backgroundOnlyRefusal(request.method, "\(request.method) requires foreground access. No input was sent.")
@@ -3096,7 +3280,7 @@ func attachedSheets(to window: AXUIElement, app: NSRunningApplication) -> [AXUIE
   var pending = [(window, 0)]
   var visited = 0
   while let (parent, depth) = pending.popLast(), visited < 180 {
-    for child in axChildren(parent).prefix(min(80, 180 - visited)) {
+    for child in axChildPage(parent, limit: min(80, 180 - visited)).elements {
       visited += 1
       let role = axString(child, kAXRoleAttribute as String)
       if role == kAXSheetRole as String { append(child) }
@@ -3205,9 +3389,9 @@ struct ExactWindowTarget {
     return fresh
   }
 
-  func snapshot() -> ResultPayload {
+  func snapshot(maxElements: Int = 400) -> ResultPayload {
     getAppStateResult(appRef: app.bundleIdentifier ?? entry.ownerName, resolvedApp: app, resolvedEntry: entry,
-      backgroundOnly: true, exactWindow: window, sheet: sheet?.element, sheets: attachments.map(\.payload))
+      backgroundOnly: true, exactWindow: window, sheet: sheet?.element, sheets: attachments.map(\.payload), maxElements: maxElements)
   }
 }
 
@@ -3615,7 +3799,7 @@ func applyWindowAction(_ request: Request, target: ExactWindowTarget, background
   }
 }
 
-func windowRequestResult(_ request: Request) -> ResultPayload? {
+func windowRequestResult(_ request: Request, maxElements: Int = 400) -> ResultPayload? {
   let p = request.params
   guard request.method == "list_windows" || p["window_id"] != nil || p["sheet_ref"] != nil else { return nil }
   do {
@@ -3642,7 +3826,7 @@ func windowRequestResult(_ request: Request) -> ResultPayload? {
     }
     let target = try ExactWindowTarget(app: exactApp(ref), windowID: id, sheetRef: sheetRef)
     switch request.method {
-    case "get_app_state": return target.snapshot()
+    case "get_app_state": return target.snapshot(maxElements: maxElements)
     case "click", "perform_secondary_action", "set_value", "scroll": return try applyWindowAction(request, target: target, backgroundOnly: backgroundOnly)
     default: throw WindowTargetError("unsupported_action", "This operation cannot verify a window-specific recipient.")
     }
@@ -3658,7 +3842,18 @@ func handleRequestLine(_ line: String) {
 
   do {
     let request = try decoder.decode(Request.self, from: Data(line.utf8))
-    if let result = windowRequestResult(request) ?? backgroundOnlyResult(request) {
+    var maxElements = 400
+    if let limit = request.params["max_elements"] {
+      guard request.method == "get_app_state", case .number(let raw) = limit,
+        let count = Int(exactly: raw), (1...400).contains(count) else {
+        let result = makeErrorResult(toolName: request.method, code: "unsupported_action",
+          message: "max_elements is an integer from 1 through 400 on get_app_state.")
+        writeResponse(Response(id: request.id, ok: true, result: result, error: nil))
+        return
+      }
+      maxElements = count
+    }
+    if let result = windowRequestResult(request, maxElements: maxElements) ?? backgroundOnlyResult(request, maxElements: maxElements) {
       writeResponse(Response(id: request.id, ok: true, result: result, error: nil))
       return
     }
@@ -3676,7 +3871,7 @@ func handleRequestLine(_ line: String) {
         writeResponse(Response(id: request.id, ok: result.ok, result: result, error: nil))
         return
       }
-      result = getAppStateResult(appRef: appRef)
+      result = getAppStateResult(appRef: appRef, maxElements: maxElements)
     case "click":
       result = clickResult(params: request.params)
     case "drag":

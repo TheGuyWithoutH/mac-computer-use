@@ -2,6 +2,8 @@
 
 Call `list_apps` to find a running app, then pass its bundle ID or app name to `get_app_state`. The native backend returns the selected window’s Accessibility (AX) tree and a PNG when capture is available. Use that snapshot to choose an element or a point.
 
+For a shorter native snapshot, pass `max_elements` from 1 to 400 (default 400). The limit applies to the Accessibility tree. Returned IDs and indices use the normal traversal order. A warning identifies omitted elements. Large tables can show the current visible rows, so refresh references after scrolling.
+
 ## Tools
 
 Every tool accepts an optional boolean `background_only`. Setting `MAC_USE_FOCUS_POLICY=background-only` on the server enforces it for all calls, including the snapshot after an edit. A request cannot override that setting. In the table, `?` marks an optional argument. App names, bundle IDs, element references, text, keys, actions and directions are strings. [Focus behavior](../BACKGROUND.md)
@@ -11,7 +13,7 @@ Every tool accepts an optional boolean `background_only`. Setting `MAC_USE_FOCUS
 | `check_permissions` | None | Reads the helpers’ Accessibility and Screen Recording grants without prompting. Check the booleans in `data.accessibility` and `data.screenRecording`. | Supported |
 | `list_apps` | None | Returns running apps and available recent-use metadata in `data.apps`. Leaves focus and the cursor overlay alone. | Supported |
 | `list_windows` | `app` | Lists window IDs, titles and bounds for one running app. | Supported |
-| `get_app_state` | `app` | Returns the AX tree, window title and optional PNG. A window in the Stage Manager strip may be brought onto the current stage for capture. | Reads without showing the overlay or revealing the window. An image may be unavailable. |
+| `get_app_state` | `app`, optional `max_elements` | Returns the AX tree, window title and optional PNG. A window in the Stage Manager strip may be brought onto the current stage for capture. | Reads without showing the overlay or revealing the window. An image may be unavailable. |
 | `click` | `app`, `element_index?`, `x?`, `y?`, `mouse_button?`, `click_count?` | Supply an element reference or both coordinates. A single left click tries the element’s AX primary action first. Pointer clicks focus the target. Buttons are `left` (default), `right` or `middle`. Count is a positive integer, default `1`. | Returns `requires_foreground` |
 | `drag` | `app`, `from_x`, `from_y`, `to_x`, `to_y` | Sends a left-button drag between two points inside the target window. | Returns `requires_foreground` |
 | `type_text` | `app`, `text` | Inserts literal Unicode text at the active insertion point, replacing any selected text. | Returns `requires_foreground` |

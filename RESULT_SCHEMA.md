@@ -268,3 +268,7 @@ This keeps compatibility with both:
 
 - human-facing chat rendering
 - machine-facing structured consumers
+
+## Bounded Accessibility trees
+
+Native snapshots return warnings when a traversal reaches its child, depth, visited-node or presented-element limit. `get_app_state.max_elements` sets the presented-element limit from 1 to 400. Large tables can return the currently visible rows and a direct column header. Refresh the snapshot after the viewport changes. The PNG keeps its normal dimensions.

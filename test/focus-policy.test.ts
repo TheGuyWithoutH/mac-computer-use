@@ -77,6 +77,7 @@ for await (const line of createInterface({ input: process.stdin })) {
         if (Object.hasOwn(params, "app") && tool.name !== "list_windows") {
           Object.assign(params, { window_id: 41, sheet_ref: "fixture-sheet" });
         }
+        if (tool.name === "get_app_state") Object.assign(params, { max_elements: 12 });
         if (requestFlag !== undefined) params.background_only = requestFlag;
         const response = await client.callTool({ name: tool.name, arguments: params });
         assert.ok(!response.isError, tool.name);
@@ -124,4 +125,20 @@ test("an unknown focus policy fails during backend startup", (t) => {
   setEnv(t, "MAC_USE_FOCUS_POLICY", "backgroud-only");
   assert.throws(() => new NativeHelperBackend(), /MAC_USE_FOCUS_POLICY/);
   assert.throws(() => new CliComputerUseBackend(), /MAC_USE_FOCUS_POLICY/);
+});
+
+test("get_app_state bounds the optional native element limit", async (t) => {
+  setEnv(t, "MAC_USE_FOCUS_POLICY");
+  setEnv(t, "PATH", "");
+  const client = await connect(t, new CliComputerUseBackend());
+  const tool = (await client.listTools()).tools.find(tool => tool.name === "get_app_state")!;
+  const limit = tool.inputSchema.properties!.max_elements as { type: string; minimum: number; maximum: number };
+  assert.equal(limit.type, "integer");
+  assert.equal(limit.minimum, 1);
+  assert.equal(limit.maximum, 400);
+  assert.ok(!tool.inputSchema.required?.includes("max_elements"));
+  const response = await client.callTool({ name: "get_app_state", arguments: { app: "fixture", max_elements: 1 } });
+  const result = response.structuredContent as unknown as ComputerUseToolResult;
+  assert.ok(!result.ok);
+  assert.equal(result.error.code, "unsupported_action");
 });
