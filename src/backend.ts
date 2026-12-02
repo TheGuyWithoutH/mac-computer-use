@@ -13,12 +13,18 @@ export function backgroundOnlyByDefault(): boolean {
 
 export type ListAppsParams = FocusPolicyParams;
 
-export interface GetAppStateParams extends FocusPolicyParams {
+export interface ListWindowsParams extends FocusPolicyParams {
   app: string;
 }
 
-export interface ClickParams extends FocusPolicyParams {
-  app: string;
+export interface WindowTargetParams extends ListWindowsParams {
+  window_id?: number;
+  sheet_ref?: string;
+}
+
+export type GetAppStateParams = WindowTargetParams;
+
+export interface ClickParams extends WindowTargetParams {
   click_count?: number;
   element_index?: string;
   mouse_button?: "left" | "right" | "middle";
@@ -26,40 +32,34 @@ export interface ClickParams extends FocusPolicyParams {
   y?: number;
 }
 
-export interface DragParams extends FocusPolicyParams {
-  app: string;
+export interface DragParams extends WindowTargetParams {
   from_x: number;
   from_y: number;
   to_x: number;
   to_y: number;
 }
 
-export interface TypeTextParams extends FocusPolicyParams {
-  app: string;
+export interface TypeTextParams extends WindowTargetParams {
   text: string;
 }
 
-export interface PressKeyParams extends FocusPolicyParams {
-  app: string;
+export interface PressKeyParams extends WindowTargetParams {
   key: string;
 }
 
-export interface SetValueParams extends FocusPolicyParams {
-  app: string;
+export interface SetValueParams extends WindowTargetParams {
   element_index: string;
   value: string;
 }
 
-export interface ScrollParams extends FocusPolicyParams {
-  app: string;
+export interface ScrollParams extends WindowTargetParams {
   direction: string;
   element_index: string;
   pages?: number;
 }
 
-export interface PerformSecondaryActionParams extends FocusPolicyParams {
+export interface PerformSecondaryActionParams extends WindowTargetParams {
   action: string;
-  app: string;
   element_index: string;
 }
 

@@ -1,6 +1,7 @@
 export const COMPUTER_USE_TOOL_NAMES = [
   "check_permissions",
   "list_apps",
+  "list_windows",
   "get_app_state",
   "click",
   "drag",
@@ -42,6 +43,8 @@ export interface ComputerUseElement {
 
 export interface ComputerUseSnapshot {
   windowTitle?: string;
+  windowId?: number;
+  sheets?: Array<{ ref: string; title?: string }>;
   treeText: string;
   elements: ComputerUseElement[];
 }
@@ -54,6 +57,10 @@ export interface ComputerUseArtifacts {
 export interface ComputerUseError {
   code:
     | "app_not_found"
+    | "window_not_found"
+    | "ambiguous_window"
+    | "stale_sheet"
+    | "modal_blocked"
     | "invalid_element"
     | "accessibility_error"
     | "permission_denied"
@@ -147,7 +154,7 @@ export function createStubSuccessResult(
     toolName,
     warnings: [],
     meta: {
-      observedShape: toolName === "list_apps" || toolName === "check_permissions" ? "text" : "state+image",
+      observedShape: ["list_apps", "list_windows", "check_permissions"].includes(toolName) ? "text" : "state+image",
     },
     ...overrides,
   };

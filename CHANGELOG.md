@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.0 (2 December 2026)
+
+- Use `list_windows` to select a specific document, including when two windows have the same title. Attached sheets have their own references so a file-picker action stays tied to its document. [Tool reference](./docs/tools.md#selecting-a-window-or-sheet)
+
 ## 0.3.0 (2 December 2026)
 
 - Keep working in your foreground app with `MAC_USE_FOCUS_POLICY=background-only`. The native helper can inspect another app and set a writable field. Actions that need focus return `requires_foreground` before sending input. [Background mode](./BACKGROUND.md#background-only-mode)

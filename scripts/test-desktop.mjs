@@ -10,6 +10,7 @@ import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { NativeHelperBackend } from "../dist/native-helper-backend.js";
 import { testBackgroundDesktop } from "./test-background-desktop.mjs";
+import { testWindowDesktop } from "./test-window-desktop.mjs";
 
 const run = promisify(execFile);
 const hosted = process.env.GITHUB_ACTIONS === "true" && process.env.RUNNER_ENVIRONMENT === "github-hosted";
@@ -157,6 +158,7 @@ try {
   const permissions = await backend.checkPermissions();
   assert.ok(permissions.ok && permissions.data.accessibility && permissions.data.screenRecording,
     "Desktop acceptance needs Accessibility and Screen Recording in this launch context. Run mac-use doctor.");
+  await testWindowDesktop({ root, tmp, baseId, launch, until, status, run });
   await run("swiftc", [path.join(root, "test/fixtures/AcceptanceWindow.swift"), "-o", path.join(tmp, "fixture")]);
   const { stdout: pid } = await run("pgrep", ["-P", String(process.pid), "-f", "ComputerUseNativeHelper"]);
   const { stdout: count } = await run(path.join(tmp, "fixture"), ["--screens"]);

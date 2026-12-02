@@ -123,6 +123,8 @@ interface ComputerUseAppRef {
 ```ts
 interface ComputerUseSnapshot {
   windowTitle?: string;
+  windowId?: number;
+  sheets?: Array<{ ref: string; title?: string }>;
   treeText: string;
   elements: ComputerUseElement[];
 }
@@ -170,6 +172,10 @@ interface ComputerUseArtifacts {
 interface ComputerUseError {
   code:
     | "app_not_found"
+    | "window_not_found"
+    | "ambiguous_window"
+    | "stale_sheet"
+    | "modal_blocked"
     | "invalid_element"
     | "accessibility_error"
     | "permission_denied"
@@ -205,6 +211,8 @@ interface ComputerUseResultMeta {
   - populate `data.apps`
   - set `meta.observedShape = "text"`
   - `snapshot` is optional
+
+- `list_windows` (native backend) returns `data.windows` with a `windowId`, title and desktop bounds for each window.
 
 - `get_app_state`
   - return `ok: true`

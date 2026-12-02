@@ -23,6 +23,7 @@ import type {
   ScrollParams,
   SetValueParams,
   TypeTextParams,
+  WindowTargetParams,
 } from "./backend.js";
 
 const execFileAsync = promisify(execFile);
@@ -40,6 +41,13 @@ function cliBackgroundOnlyError(toolName: ComputerUseToolName): ComputerUseError
 
 export class CliComputerUseBackend implements ComputerUseBackend {
   private readonly backgroundOnly = backgroundOnlyByDefault();
+
+  private targetingError(tool: ComputerUseToolName, params: WindowTargetParams): ComputerUseErrorResult | undefined {
+    if (this.backgroundOnly || params.background_only) return cliBackgroundOnlyError(tool);
+    if (params.window_id !== undefined || params.sheet_ref !== undefined) {
+      return createErrorResult(tool, "unsupported_action", "Exact window and sheet targeting require the native backend.");
+    }
+  }
 
   async listApps(_params: ListAppsParams): Promise<ComputerUseSuccessResult | ComputerUseErrorResult> {
     if (this.backgroundOnly || _params.background_only) return cliBackgroundOnlyError("list_apps");
@@ -77,7 +85,8 @@ export class CliComputerUseBackend implements ComputerUseBackend {
   }
 
   async getAppState(params: GetAppStateParams): Promise<ComputerUseSuccessResult | ComputerUseErrorResult> {
-    if (this.backgroundOnly || params.background_only) return cliBackgroundOnlyError("get_app_state");
+    const refusal = this.targetingError("get_app_state", params);
+    if (refusal) return refusal;
     const app = await resolveRunningApp(params.app);
     if (!app) {
       return createErrorResult("get_app_state", "app_not_found", `appNotFound("${params.app}")`);
@@ -129,7 +138,8 @@ export class CliComputerUseBackend implements ComputerUseBackend {
   }
 
   async click(_params: ClickParams) {
-    if (this.backgroundOnly || _params.background_only) return cliBackgroundOnlyError("click");
+    const refusal = this.targetingError("click", _params);
+    if (refusal) return refusal;
     const app = await resolveRunningApp(_params.app);
     if (!app) {
       return createErrorResult("click", "app_not_found", `appNotFound("${_params.app}")`);
@@ -190,12 +200,14 @@ export class CliComputerUseBackend implements ComputerUseBackend {
   }
 
   async drag(_params: DragParams) {
-    if (this.backgroundOnly || _params.background_only) return cliBackgroundOnlyError("drag");
+    const refusal = this.targetingError("drag", _params);
+    if (refusal) return refusal;
     return createErrorResult("drag", "unsupported_action", "CLI backend does not implement drag yet.");
   }
 
   async typeText(_params: TypeTextParams) {
-    if (this.backgroundOnly || _params.background_only) return cliBackgroundOnlyError("type_text");
+    const refusal = this.targetingError("type_text", _params);
+    if (refusal) return refusal;
     const app = await resolveRunningApp(_params.app);
     if (!app) {
       return createErrorResult("type_text", "app_not_found", `appNotFound("${_params.app}")`);
@@ -220,7 +232,8 @@ export class CliComputerUseBackend implements ComputerUseBackend {
   }
 
   async pressKey(_params: PressKeyParams) {
-    if (this.backgroundOnly || _params.background_only) return cliBackgroundOnlyError("press_key");
+    const refusal = this.targetingError("press_key", _params);
+    if (refusal) return refusal;
     const app = await resolveRunningApp(_params.app);
     if (!app) {
       return createErrorResult("press_key", "app_not_found", `appNotFound("${_params.app}")`);
@@ -250,17 +263,20 @@ export class CliComputerUseBackend implements ComputerUseBackend {
   }
 
   async setValue(_params: SetValueParams) {
-    if (this.backgroundOnly || _params.background_only) return cliBackgroundOnlyError("set_value");
+    const refusal = this.targetingError("set_value", _params);
+    if (refusal) return refusal;
     return createErrorResult("set_value", "unsupported_action", "CLI backend does not implement set_value yet.");
   }
 
   async scroll(_params: ScrollParams) {
-    if (this.backgroundOnly || _params.background_only) return cliBackgroundOnlyError("scroll");
+    const refusal = this.targetingError("scroll", _params);
+    if (refusal) return refusal;
     return createErrorResult("scroll", "unsupported_action", "CLI backend does not implement scroll yet.");
   }
 
   async performSecondaryAction(_params: PerformSecondaryActionParams) {
-    if (this.backgroundOnly || _params.background_only) return cliBackgroundOnlyError("perform_secondary_action");
+    const refusal = this.targetingError("perform_secondary_action", _params);
+    if (refusal) return refusal;
     return createErrorResult(
       "perform_secondary_action",
       "unsupported_action",

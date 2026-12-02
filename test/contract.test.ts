@@ -7,6 +7,7 @@ test("contract exposes diagnostics and the observed tool names", () => {
   assert.deepEqual(COMPUTER_USE_TOOL_NAMES, [
     "check_permissions",
     "list_apps",
+    "list_windows",
     "get_app_state",
     "click",
     "drag",

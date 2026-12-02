@@ -13,6 +13,7 @@ import type {
   FocusPolicyParams,
   GetAppStateParams,
   ListAppsParams,
+  ListWindowsParams,
   PerformSecondaryActionParams,
   PressKeyParams,
   ScrollParams,
@@ -51,6 +52,10 @@ export class NativeHelperBackend implements ComputerUseBackend {
 
   async listApps(params: ListAppsParams): Promise<ComputerUseToolResult> {
     return this.send("list_apps", params);
+  }
+
+  async listWindows(params: ListWindowsParams): Promise<ComputerUseToolResult> {
+    return this.send("list_windows", params);
   }
 
   async getAppState(params: GetAppStateParams): Promise<ComputerUseToolResult> {

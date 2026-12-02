@@ -51,6 +51,11 @@ function renderResultText(result: ComputerUseToolResult): string {
     return apps.length > 0 ? JSON.stringify(apps, null, 2) : "No apps found.";
   }
 
+  if (result.toolName === "list_windows") {
+    const windows = result.data?.windows;
+    return Array.isArray(windows) && windows.length ? JSON.stringify(windows, null, 2) : "No windows found.";
+  }
+
   return `${result.toolName} completed.`;
 }
 
@@ -61,8 +66,22 @@ const focusPolicy = {
   ),
 };
 
+const appTarget = {
+  app: z.string(),
+  window_id: z.number().int().min(1).max(0xffffffff).optional().describe("Exact windowId from list_windows."),
+  sheet_ref: z.string().min(1).optional().describe("Attached sheet ref from this window's snapshot. Requires window_id."),
+  ...focusPolicy,
+};
+
 function registerTools(server: McpServer, backend: ComputerUseBackend): void {
   if (backend instanceof NativeHelperBackend) {
+    server.tool(
+      "list_windows",
+      "List windows of a running app and their IDs without activating them.",
+      { app: z.string(), ...focusPolicy },
+      { readOnlyHint: true, openWorldHint: false },
+      async (params) => toolResponse(await backend.listWindows(params)),
+    );
     server.tool(
       "check_permissions",
       "Check Accessibility and Screen Recording for the native helpers without prompting or capturing the screen.",
@@ -82,7 +101,7 @@ function registerTools(server: McpServer, backend: ComputerUseBackend): void {
   server.tool(
     "get_app_state",
     "Get the current app state and accessibility tree.",
-    { app: z.string(), ...focusPolicy },
+    appTarget,
     async (params) => toolResponse(await backend.getAppState(params)),
   );
 
@@ -90,8 +109,7 @@ function registerTools(server: McpServer, backend: ComputerUseBackend): void {
     "click",
     "Click an element by id or coordinates.",
     {
-      ...focusPolicy,
-      app: z.string(),
+      ...appTarget,
       click_count: z.number().int().min(1).optional(),
       element_index: z.string().optional(),
       mouse_button: z.enum(["left", "right", "middle"]).optional(),
@@ -105,8 +123,7 @@ function registerTools(server: McpServer, backend: ComputerUseBackend): void {
     "drag",
     "Drag from one coordinate to another.",
     {
-      ...focusPolicy,
-      app: z.string(),
+      ...appTarget,
       from_x: z.number(),
       from_y: z.number(),
       to_x: z.number(),
@@ -119,8 +136,7 @@ function registerTools(server: McpServer, backend: ComputerUseBackend): void {
     "type_text",
     "Type literal text into an app.",
     {
-      ...focusPolicy,
-      app: z.string(),
+      ...appTarget,
       text: z.string(),
     },
     async (params: TypeTextParams) => toolResponse(await backend.typeText(params)),
@@ -130,8 +146,7 @@ function registerTools(server: McpServer, backend: ComputerUseBackend): void {
     "press_key",
     "Press a key or key combination in an app.",
     {
-      ...focusPolicy,
-      app: z.string(),
+      ...appTarget,
       key: z.string(),
     },
     async (params: PressKeyParams) => toolResponse(await backend.pressKey(params)),
@@ -141,8 +156,7 @@ function registerTools(server: McpServer, backend: ComputerUseBackend): void {
     "set_value",
     "Set the value of a settable UI element.",
     {
-      ...focusPolicy,
-      app: z.string(),
+      ...appTarget,
       element_index: z.string(),
       value: z.string(),
     },
@@ -153,8 +167,7 @@ function registerTools(server: McpServer, backend: ComputerUseBackend): void {
     "scroll",
     "Scroll a UI element.",
     {
-      ...focusPolicy,
-      app: z.string(),
+      ...appTarget,
       direction: z.string(),
       element_index: z.string(),
       pages: z.number().int().min(1).optional(),
@@ -166,9 +179,8 @@ function registerTools(server: McpServer, backend: ComputerUseBackend): void {
     "perform_secondary_action",
     "Invoke a secondary accessibility action on an element.",
     {
-      ...focusPolicy,
+      ...appTarget,
       action: z.string(),
-      app: z.string(),
       element_index: z.string(),
     },
     async (params: PerformSecondaryActionParams) => toolResponse(await backend.performSecondaryAction(params)),
