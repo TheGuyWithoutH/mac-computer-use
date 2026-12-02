@@ -1,13 +1,10 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
-import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 
-import { createErrorResult, type ComputerUseToolResult } from "./contract.js";
+import type { ComputerUseToolResult } from "./contract.js";
 import type {
   ClickParams,
   ComputerUseBackend,
@@ -21,8 +18,8 @@ import type {
   TypeTextParams,
 } from "./backend.js";
 import type { HelperRequest, HelperResponse, HelperMethod } from "./helper-protocol.js";
+import { prepareHelpers } from "./helper-cache.js";
 
-const execFileAsync = promisify(execFile);
 const moduleDir = path.dirname(fileURLToPath(import.meta.url));
 const packageRoot = path.resolve(moduleDir, "..");
 const helperSourceDir = path.join(packageRoot, "helper");
@@ -31,17 +28,23 @@ function helperCachePath(): string {
   return process.env.MAC_USE_CACHE_DIR ?? path.join(os.homedir(), "Library", "Caches", "mac-use");
 }
 
+interface HelperSession {
+  process: ChildProcessWithoutNullStreams;
+  pending: Map<string, {
+    resolve: (result: ComputerUseToolResult) => void;
+    reject: (error: Error) => void;
+  }>;
+}
+
 export class NativeHelperBackend implements ComputerUseBackend {
-  private child: ChildProcessWithoutNullStreams | null = null;
-  private readonly pending = new Map<
-    string,
-    {
-      resolve: (result: ComputerUseToolResult) => void;
-      reject: (error: Error) => void;
-    }
-  >();
+  private session: HelperSession | null = null;
+  private closeGeneration = 0;
   private nextId = 0;
   private helperReady: Promise<string> | null = null;
+
+  async checkPermissions(): Promise<ComputerUseToolResult> {
+    return this.send("check_permissions", {});
+  }
 
   async listApps(_params: ListAppsParams): Promise<ComputerUseToolResult> {
     return this.send("list_apps", {});
@@ -80,40 +83,44 @@ export class NativeHelperBackend implements ComputerUseBackend {
   }
 
   close(): void {
-    if (!this.child) {
-      return;
+    this.closeGeneration++;
+    if (this.session) {
+      this.endSession(this.session, new Error("Native helper was closed."));
     }
-    this.child.kill();
-    this.child = null;
   }
 
   private async send(method: HelperMethod, params: Record<string, unknown>): Promise<ComputerUseToolResult> {
-    await this.ensureHelperBinary();
-    const child = this.ensureChild();
+    const generation = this.closeGeneration;
+    const helperBinary = await this.ensureHelperBinary();
+    if (generation !== this.closeGeneration) throw new Error("Native helper was closed.");
+    const session = this.ensureChild(helperBinary);
     const id = `req_${++this.nextId}`;
     const request: HelperRequest = { id, method, params };
-
-    const result = await new Promise<ComputerUseToolResult>((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      child.stdin.write(`${JSON.stringify(request)}\n`);
+    const line = JSON.stringify(request) + "\n";
+    return new Promise<ComputerUseToolResult>((resolve, reject) => {
+      session.pending.set(id, { resolve, reject });
+      try {
+        session.process.stdin.write(line, (error) => {
+          if (error) this.endSession(session, error);
+        });
+      } catch (error) {
+        this.endSession(session, error instanceof Error ? error : new Error(String(error)));
+      }
     });
-
-    return result;
   }
 
-  private ensureChild(): ChildProcessWithoutNullStreams {
-    if (this.child) {
-      return this.child;
-    }
+  private ensureChild(helperBinary: string): HelperSession {
+    if (this.session) return this.session;
 
-    const cachePath = helperCachePath();
-    const helperBinary = path.join(cachePath, "ComputerUseNativeHelper");
     const child = spawn(helperBinary, [], {
       cwd: process.cwd(),
       stdio: ["pipe", "pipe", "pipe"],
       env: process.env,
     });
 
+    const session: HelperSession = { process: child, pending: new Map() };
+    this.session = session;
+    const fail = (error: Error) => this.endSession(session, error);
     const stdout = readline.createInterface({ input: child.stdout });
     stdout.on("line", (line) => {
       if (!line.trim()) {
@@ -123,18 +130,21 @@ export class NativeHelperBackend implements ComputerUseBackend {
       let parsed: HelperResponse;
       try {
         parsed = JSON.parse(line) as HelperResponse;
+        if (!parsed || typeof parsed.id !== "string" || typeof parsed.ok !== "boolean") {
+          throw new Error("Missing response ID or status.");
+        }
       } catch (error) {
-        this.rejectAll(new Error(`Failed to parse native helper response: ${String(error)}`));
+        fail(new Error(`Failed to parse native helper response: ${String(error)}`));
         return;
       }
 
-      const pending = this.pending.get(parsed.id);
+      const pending = session.pending.get(parsed.id);
       if (!pending) {
         return;
       }
-      this.pending.delete(parsed.id);
+      session.pending.delete(parsed.id);
 
-      if (parsed.ok && parsed.result) {
+      if (parsed.result) {
         pending.resolve(parsed.result);
         return;
       }
@@ -148,19 +158,24 @@ export class NativeHelperBackend implements ComputerUseBackend {
       stderr += text;
     });
 
-    child.on("error", (error) => {
-      this.rejectAll(error instanceof Error ? error : new Error(String(error)));
-      this.child = null;
+    child.on("error", fail);
+    child.stdin.on("error", fail);
+    stdout.on("error", fail);
+    child.stderr.on("error", fail);
+    const detach = () => {
+      if (this.session === session) this.session = null;
+    };
+    // Buffered stdout can still resolve this process's final requests after exit.
+    child.once("exit", detach);
+    stdout.once("close", () => {
+      const detail = stderr.trim();
+      fail(new Error(`Native helper output closed.${detail ? " " + detail : ""}`));
     });
-
-    child.on("close", (code) => {
-      const detail = stderr.trim().length > 0 ? ` ${stderr.trim()}` : "";
-      this.rejectAll(new Error(`Native helper exited with code ${code ?? "unknown"}.${detail}`));
-      this.child = null;
+    child.once("close", (code, signal) => {
+      const detail = stderr.trim();
+      fail(new Error(`Native helper exited with ${signal ?? "code " + code}.${detail ? " " + detail : ""}`));
     });
-
-    this.child = child;
-    return child;
+    return session;
   }
 
   private async ensureHelperBinary(): Promise<string> {
@@ -168,41 +183,7 @@ export class NativeHelperBackend implements ComputerUseBackend {
       return this.helperReady;
     }
 
-    this.helperReady = (async () => {
-      const cachePath = helperCachePath();
-      await fs.mkdir(cachePath, { recursive: true });
-      const helperTargets = [
-        {
-          source: path.join(helperSourceDir, "ComputerUseNativeHelper.swift"),
-          binary: path.join(cachePath, "ComputerUseNativeHelper"),
-        },
-        {
-          source: path.join(helperSourceDir, "WindowCaptureHelper.swift"),
-          binary: path.join(cachePath, "WindowCaptureHelper"),
-        },
-      ];
-
-      for (const target of helperTargets) {
-        const [sourceStat, binaryStat] = await Promise.all([
-          fs.stat(target.source),
-          fs.stat(target.binary).catch(() => null),
-        ]);
-
-        const binaryIsFresh = binaryStat && binaryStat.mtimeMs >= sourceStat.mtimeMs;
-        if (!binaryIsFresh) {
-          await execFileAsync("swiftc", [target.source, "-o", target.binary], {
-            cwd: packageRoot,
-            env: {
-              ...process.env,
-              CLANG_MODULE_CACHE_PATH: cachePath,
-              SWIFT_MODULECACHE_PATH: cachePath,
-            },
-          });
-        }
-      }
-
-      return path.join(cachePath, "ComputerUseNativeHelper");
-    })().catch((error) => {
+    this.helperReady = prepareHelpers(helperSourceDir, helperCachePath()).catch((error) => {
       this.helperReady = null;
       throw error;
     });
@@ -210,10 +191,11 @@ export class NativeHelperBackend implements ComputerUseBackend {
     return this.helperReady;
   }
 
-  private rejectAll(error: Error): void {
-    for (const pending of this.pending.values()) {
-      pending.reject(error);
-    }
-    this.pending.clear();
+  private endSession(session: HelperSession, error: Error): void {
+    if (this.session === session) this.session = null;
+    for (const request of session.pending.values()) request.reject(error);
+    session.pending.clear();
+    const child = session.process;
+    if (!child.killed && child.exitCode === null && child.signalCode === null) child.kill();
   }
 }

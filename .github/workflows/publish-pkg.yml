@@ -3,6 +3,13 @@ name: Publish package
 on:
   workflow_dispatch:
     inputs:
+      runner:
+        description: "macOS runner for release verification"
+        type: choice
+        default: macos-latest
+        options:
+          - macos-latest
+          - macos-15-intel
       tag:
         description: "npm dist-tag to publish"
         required: true
@@ -11,7 +18,7 @@ on:
         description: "Run npm publish without publishing"
         required: true
         type: boolean
-        default: false
+        default: true
 
 permissions:
   contents: read
@@ -20,7 +27,7 @@ permissions:
 jobs:
   publish:
     name: Publish npm package
-    runs-on: macos-latest
+    runs-on: ${{ inputs.runner }}
 
     steps:
       - name: Check out repository
@@ -45,10 +52,15 @@ jobs:
       - name: Test
         run: npm test
 
+      - name: Exercise all native tools on the disposable desktop
+        run: node scripts/test-desktop.mjs
+
+      - name: Verify packed installation
+        run: node scripts/test-packed.mjs
+
       - name: Verify package version is unpublished
-        if: ${{ !inputs.dry_run }}
         run: |
-          package_version="$(node -p "const pkg = require('./package.json'); `${pkg.name}@${pkg.version}`")"
+          package_version="$(node -p "const pkg = require('./package.json'); pkg.name + '@' + pkg.version")"
           echo "Checking ${package_version}"
           if npm view "${package_version}" version >/tmp/npm-view.out 2>&1; then
             echo "${package_version} already exists on npm"
@@ -60,6 +72,11 @@ jobs:
           fi
 
       - name: Publish package
-        run: npm publish --access public --provenance --tag "${{ inputs.tag }}" ${{ inputs.dry_run && '--dry-run' || '' }}
+        run: |
+          args=(--access public --provenance --tag "$NPM_TAG")
+          if [[ "$DRY_RUN" == "true" ]]; then args+=(--dry-run); fi
+          npm publish "${args[@]}"
         env:
+          NPM_TAG: ${{ inputs.tag }}
+          DRY_RUN: ${{ inputs.dry_run }}
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

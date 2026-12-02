@@ -1,0 +1,76 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { readFile } from "node:fs/promises";
+import test from "node:test";
+
+async function checkSwift(helper: string, fixture: string) {
+  const source = await readFile(new URL(`../helper/${helper}.swift`, import.meta.url), "utf8");
+  // Exit after the fixture, before the helper can start its CLI or contact WindowServer.
+  const result = spawnSync("xcrun", ["swift", "-"], {
+    input: fixture + "\nprint(\"passed\")\nexit(0)\n" + source, encoding: "utf8", timeout: 180_000,
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim(), "passed");
+}
+
+test("Stage Manager reads the background window first and checks the result of revealing it", {
+  skip: process.platform !== "darwin",
+}, async () => {
+  await checkSwift("ComputerUseNativeHelper", String.raw`
+let testDisplay = CGRect(x: 0, y: 0, width: 1440, height: 900)
+func fixtureWindow(_ bounds: CGRect) -> WindowEntry {
+  WindowEntry(pid: 12, windowID: 27, ownerName: "Fixture", title: "Example", bounds: bounds)
+}
+let tile = fixtureWindow(CGRect(x: 12, y: 230, width: 100, height: 80))
+let full = fixtureWindow(CGRect(x: 300, y: 200, width: 800, height: 640))
+let fixtureImage = ArtifactsPayload(screenshotMimeType: "image/png", screenshotBase64: "fixture")
+let direct = captureStageThumbnail(tile, displays: [testDisplay], readFullSize: { fixtureImage },
+  materialize: { fatalError("A full-size background read must leave the current stage alone") },
+  capture: { _ in fatalError("Unexpected second capture") })
+precondition(direct.image != nil && direct.warning == nil)
+
+var steps: [String] = []
+let revealed = captureStageThumbnail(tile, displays: [testDisplay], readFullSize: {
+  steps.append("read"); return nil
+}, materialize: {
+  steps.append("reveal"); return full
+}, capture: { current in
+  precondition(current.bounds == full.bounds)
+  steps.append("capture"); return fixtureImage
+})
+precondition(steps == ["read", "reveal", "capture"] && revealed.image != nil && revealed.warning == nil)
+let staleImage = captureStageThumbnail(tile, displays: [testDisplay], readFullSize: { nil },
+  materialize: { full }, capture: { _ in nil })
+precondition(staleImage.image == nil && staleImage.warning?.contains("could not be verified") == true)
+
+let movedTile = fixtureWindow(tile.bounds.offsetBy(dx: 450, dy: 10))
+for unchanged in [tile, movedTile, nil] {
+  let stillSmall = captureStageThumbnail(tile, displays: [testDisplay], readFullSize: { nil },
+    materialize: { unchanged }, capture: { _ in fatalError("Thumbnail must not become a screenshot") })
+  precondition(stillSmall.image == nil && stillSmall.warning?.contains("thumbnail-sized") == true)
+}
+`);
+});
+
+test("Stage Manager rejects enlarged, padded, cropped, and incomplete ScreenCaptureKit frames", {
+  skip: process.platform !== "darwin",
+}, async () => {
+  await checkSwift("WindowCaptureHelper", String.raw`
+let full = CGRect(x: 0, y: 0, width: 800, height: 640)
+let tile = CGRect(x: 0, y: 0, width: 100, height: 80)
+func matches(_ content: CGRect, _ bufferSize: CGSize, scale: Double = 1,
+             status: SCFrameStatus = .complete) -> Bool {
+  frameMatchesFullWindow([.status: status.rawValue, .contentScale: scale,
+    .contentRect: content.dictionaryRepresentation], bufferSize: bufferSize, expected: full.size)
+}
+precondition(matches(full, full.size))
+precondition(matches(full, full.size, scale: 0.5)) // Retina to one pixel per window point.
+precondition(!matches(full, full.size, scale: 8))
+precondition(!matches(tile, full.size))
+precondition(!matches(full.offsetBy(dx: 6, dy: 0), full.size))
+precondition(!matches(full, tile.size))
+precondition(!matches(full, full.size, status: .idle))
+precondition(!frameMatchesFullWindow([:], bufferSize: full.size, expected: full.size))
+`);
+});

@@ -1,0 +1,19 @@
+# Changelog
+
+## 0.2.0 (2 December 2026)
+
+### Desktop control
+
+- Native clicks and drags send input to the target process and window without moving the system pointer. A single left click on an element ID tries its primary Accessibility action first. Scrolls use the native scrollbar when available and report whether movement could be verified.
+- The cursor follows the target across displays, rotates around the tip of its rounded shape, and fades between requests. Listing apps leaves the overlay alone.
+- Window screenshots use one pixel per logical window point on both Retina and external displays. Stage Manager capture first tries to read the window without activation. If only a thumbnail remains, the result includes a warning.
+- Keyboard shortcuts follow the active layout, including French AZERTY and Dvorak Command mappings. Typing sends literal Unicode to the target process and preserves the current selection. Focus can still briefly switch for actions that require activation.
+- Snapshot text uses localized macOS role descriptions. Structured Accessibility roles, IDs, and action names remain available to clients.
+
+### Installation and diagnostics
+
+- Run `mac-use doctor` from a terminal or call `check_permissions` inside an MCP host. Both show which native helper has Accessibility and which has Screen Recording.
+- Updates build a matched helper pair from the packaged Swift sources. A delayed exit from a previous helper no longer interrupts its replacement. Large screenshot responses are drained while the capture process writes them.
+- Both `mac-use` and `mac-computer-use` are tested from outside the project directory after a fresh npm installation. Thanks to Nate Kettles for the original launcher fix.
+
+[Changes since the previous published source revision](https://github.com/TheGuyWithoutH/mac-computer-use/compare/cfde2533edb2dff6c1d6400e0d7004c8258a9944...v0.2.0) · [Focus behavior by tool](./BACKGROUND.md)

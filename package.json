@@ -1,6 +1,6 @@
 {
   "name": "mac-use",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "macOS Computer Use MCP server with a native Swift helper.",
   "type": "module",
   "license": "MIT",
@@ -42,8 +42,13 @@
     "dist/**/*.js",
     "helper/",
     "README.md",
+    "CHANGELOG.md",
     "RESULT_SCHEMA.md",
-    "SPECS.md"
+    "SPECS.md",
+    "BACKGROUND.md",
+    "COMPARE.md",
+    "NOTES.md",
+    "docs/distribution.md"
   ],
   "scripts": {
     "start": "node --import tsx src/server.ts",

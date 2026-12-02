@@ -1,4 +1,5 @@
 export const COMPUTER_USE_TOOL_NAMES = [
+  "check_permissions",
   "list_apps",
   "get_app_state",
   "click",
@@ -145,7 +146,7 @@ export function createStubSuccessResult(
     toolName,
     warnings: [],
     meta: {
-      observedShape: toolName === "list_apps" ? "text" : "state+image",
+      observedShape: toolName === "list_apps" || toolName === "check_permissions" ? "text" : "state+image",
     },
     ...overrides,
   };
