@@ -69,8 +69,10 @@ final class TestApp: NSObject, NSApplicationDelegate {
     rootItem.submenu = edit
     edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
     NSApp.mainMenu = menu
-    NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseDragged, .scrollWheel, .rightMouseDown]) { event in
-      self.pointerEvents[String(event.type.rawValue)] = "\(event.windowNumber) @ \(event.locationInWindow), dy \(event.scrollingDeltaY)"
+    NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp, .leftMouseDragged, .scrollWheel, .rightMouseDown, .rightMouseUp]) { event in
+      // AppKit raises an exception if a non-wheel event is asked for scroll deltas.
+      let detail = event.type == .scrollWheel ? "dy \(event.scrollingDeltaY)" : "clicks \(event.clickCount)"
+      self.pointerEvents[String(event.type.rawValue)] = "\(event.windowNumber) @ \(event.locationInWindow), \(detail)"
       return event
     }
     window.title = "Mac Use acceptance"
