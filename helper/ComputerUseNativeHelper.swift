@@ -2019,14 +2019,20 @@ func mouseButton(from rawValue: String?) -> CGMouseButton {
   }
 }
 
+func accessibilityOwner(_ system: AXUIElement, _ attribute: CFString) -> (pid: pid_t?, status: AXError) {
+  var value: CFTypeRef?
+  let status = AXUIElementCopyAttributeValue(system, attribute, &value)
+  guard status == .success else { return (nil, status) }
+  guard let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return (nil, .noValue) }
+  var pid: pid_t = 0
+  let lookup = AXUIElementGetPid(unsafeBitCast(value, to: AXUIElement.self), &pid)
+  return (lookup == .success && pid > 0 ? pid : nil, lookup)
+}
+
 // NSRunningApplication.isActive is cached until AppKit delivers changes. Query
 // the system accessibility server for the process currently receiving input.
 func frontmostPID() -> pid_t? {
-  guard let focused = axElementValue(AXUIElementCreateSystemWide(), kAXFocusedApplicationAttribute as String) else {
-    return nil
-  }
-  var pid: pid_t = 0
-  return AXUIElementGetPid(focused, &pid) == .success && pid > 0 ? pid : nil
+  accessibilityOwner(AXUIElementCreateSystemWide(), kAXFocusedApplicationAttribute as CFString).pid
 }
 
 func activateForInput(_ app: NSRunningApplication) -> Bool {
@@ -2431,10 +2437,58 @@ func backgroundOnlyRefusal(_ tool: String, _ reason: String) -> ResultPayload {
   makeErrorResult(toolName: tool, code: "requires_foreground", message: reason)
 }
 
-func verifiedBackgroundApp(_ app: NSRunningApplication) -> Bool {
-  guard !app.isTerminated, let focused = frontmostPID(),
-    let front = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return false }
-  return focused == front && focused != app.processIdentifier
+struct ForegroundObservation {
+  let workspace: pid_t?
+  let focusedApp: pid_t?
+  let focusedElement: pid_t?
+  let windowOwner: pid_t?
+
+  func verifiesBackground(target: pid_t, targetActive: Bool) -> Bool {
+    guard target > 0, !targetActive, let workspace, workspace > 0, workspace != target else { return false }
+    let independent = [focusedApp, focusedElement, windowOwner].compactMap { $0 }
+    return !independent.isEmpty && independent.allSatisfy { $0 == workspace }
+  }
+}
+
+func visibleFrontWindowOwner(_ windows: [[String: Any]]) -> pid_t? {
+  // WindowServer returns on-screen windows in front-to-back order. Ignore menus,
+  // transparent surfaces and other levels, which do not identify the key app.
+  let front = windows.first {
+    ($0[kCGWindowLayer as String] as? Int) == Int(CGWindowLevelForKey(.normalWindow)) &&
+      (($0[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 0) > 0
+  }
+  return front?[kCGWindowOwnerPID as String] as? pid_t
+}
+
+func backgroundTargetRefusal(_ target: NSRunningApplication) -> ResultPayload? {
+  // A helper serving only quiet calls has never created the AppKit overlay.
+  // Initialize that connection without a window or the ability to activate.
+  if NSApp == nil {
+    let app = NSApplication.shared
+    guard app.activationPolicy() == .prohibited || app.setActivationPolicy(.prohibited) else {
+      return backgroundOnlyRefusal("set_value", "Could not start a nonactivating focus observer. No value was written.")
+    }
+  }
+  // AppKit updates running-application properties on the main run loop. The
+  // input reader waits for this entire handler, so no other request can nest here.
+  RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.015))
+  let system = AXUIElementCreateSystemWide()
+  let app = accessibilityOwner(system, kAXFocusedApplicationAttribute as CFString)
+  let element = accessibilityOwner(system, kAXFocusedUIElementAttribute as CFString)
+  let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+  let observed = ForegroundObservation(workspace: NSWorkspace.shared.frontmostApplication?.processIdentifier,
+    focusedApp: app.pid, focusedElement: element.pid, windowOwner: visibleFrontWindowOwner(windows))
+  let active = target.isActive
+  let terminated = target.isTerminated
+  guard !terminated && observed.verifiesBackground(target: target.processIdentifier, targetActive: active) else {
+    func pid(_ value: pid_t?) -> String { value.map(String.init) ?? "unknown" }
+    return backgroundOnlyRefusal("set_value",
+      "Background focus could not be verified. No value was written. " +
+      "target=\(target.processIdentifier) active=\(active) terminated=\(terminated) workspace=\(pid(observed.workspace)) " +
+      "AXApp=\(pid(app.pid))(\(app.status.rawValue)) AXElement=\(pid(element.pid))(\(element.status.rawValue)) " +
+      "frontWindow=\(pid(observed.windowOwner))")
+  }
+  return nil
 }
 
 func setBackgroundValue(appRef: String, elementIndex: String, value: String) -> ResultPayload {
@@ -2445,9 +2499,10 @@ func setBackgroundValue(appRef: String, elementIndex: String, value: String) -> 
   guard !matches.isEmpty else {
     return makeErrorResult(toolName: "set_value", code: "app_not_found", message: "The target app is not running.")
   }
-  guard matches.count == 1, let app = matches.first, verifiedBackgroundApp(app) else {
-    return backgroundOnlyRefusal("set_value", "A single background target app could not be verified. No value was written.")
+  guard matches.count == 1, let app = matches.first else {
+    return backgroundOnlyRefusal("set_value", "The app reference matched \(matches.count) running processes. No value was written.")
   }
+  if let refusal = backgroundTargetRefusal(app) { return refusal }
   guard let element = axElementByIndex(for: app, index: elementIndex) else {
     return makeErrorResult(toolName: "set_value", code: "invalid_element", message: "The element is missing or ambiguous. Refresh the app state.")
   }
@@ -2457,9 +2512,7 @@ func setBackgroundValue(appRef: String, elementIndex: String, value: String) -> 
     return backgroundOnlyRefusal("set_value", "The addressed element could not be verified as writable in the target app. No value was written.")
   }
   // AX traversal can take time. Check the process receiving input immediately before the one allowed write.
-  guard verifiedBackgroundApp(app) else {
-    return backgroundOnlyRefusal("set_value", "The target is no longer verifiably in the background. No value was written.")
-  }
+  if let refusal = backgroundTargetRefusal(app) { return refusal }
   let status = AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, value as CFString)
   if status == .attributeUnsupported || status == .notImplemented || status == .actionUnsupported {
     return backgroundOnlyRefusal("set_value", "The app rejected the direct Accessibility write as unsupported.")

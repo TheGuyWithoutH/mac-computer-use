@@ -49,13 +49,6 @@ export async function testBackgroundDesktop({ root, tmp, baseId, launch, until, 
     await until(target, s => !s.active && s.front === witnessID, "Target stayed frontmost");
     await until(witness, s => s.active && s.selectionStart === 1 && s.selectionLength === 0, "Witness editor not ready");
 
-    // Isolate native policy/grants from the separate synthetic keyboard producer.
-    await snapshot("set_value", { app: targetID, element_index: "primaryField", value: "write preflight" });
-    await until(target, s => s.primaryText === "write preflight" && s.front === witnessID, "Native background write preflight failed");
-    await snapshot("set_value", { app: targetID, element_index: "primaryField", value: "original" });
-    await until(target, s => s.primaryText === "original" && s.front === witnessID, "Native background write restore failed");
-    console.log("Native strict AX write and readback passed before launching the keyboard probe.");
-
     let typingTrial = 0;
     async function whileTyping(label, work) {
       const before = await witness();
@@ -74,6 +67,54 @@ export async function testBackgroundDesktop({ root, tmp, baseId, launch, until, 
       }
       return (await keyboard).sent;
     }
+
+    async function moveAndRestore(title, key) {
+      const originalFrame = (await target())[key];
+      const [x, y, width, height] = originalFrame;
+      const move = (a, b) => run(probe, ["--move", String(targetApp.pid), title, String(a), String(b)]);
+      let movedFrame, restoredFrame;
+      try {
+        await move(x + 32, y + 24);
+        const moved = await until(target, s => s[key][0] === x + 32 && s[key][1] === y + 24,
+          "AppKit missed the cross-process AX move of " + title);
+        movedFrame = moved[key];
+        assert.deepEqual(movedFrame, [x + 32, y + 24, width, height]);
+      } finally {
+        await move(x, y);
+        const restored = await until(target, s => JSON.stringify(s[key]) === JSON.stringify(originalFrame),
+          "AppKit readback differs from the original frame of " + title);
+        restoredFrame = restored[key];
+      }
+      return { originalFrame, movedFrame, restoredFrame };
+    }
+
+    // Exercise three independent capabilities. A policy refusal must not hide
+    // whether the runner can deliver real keys or move the two fixture windows.
+    const calibrations = [
+      ["OS-routed keyboard", async () => {
+        const sent = await whileTyping("Keyboard calibration", async () => {});
+        await until(witness, s => s.primaryText === "A" + sent + "|Z" && s.selectionStart === sent.length + 1 &&
+          s.selectionLength === 0, "Keyboard calibration lost input or moved the insertion point");
+      }],
+      ["Cross-process AX window movement", () => moveAndRestore("Original document", "primaryFrame")],
+      ["Native background set_value", async () => {
+        await snapshot("set_value", { app: targetID, element_index: "primaryField", value: "write preflight" });
+        await until(target, s => s.primaryText === "write preflight" && s.front === witnessID, "Native background write preflight failed");
+        await snapshot("set_value", { app: targetID, element_index: "primaryField", value: "original" });
+        await until(target, s => s.primaryText === "original" && s.front === witnessID, "Native background write restore failed");
+      }],
+    ];
+    const failures = [];
+    for (const [label, calibrate] of calibrations) {
+      try {
+        const evidence = await calibrate();
+        console.log(label + " calibration passed." + (evidence ? " " + JSON.stringify(evidence) : ""));
+      } catch (error) {
+        console.error(label + " calibration failed: " + error.message);
+        failures.push(error);
+      }
+    }
+    if (failures.length) throw new AggregateError(failures, "Disposable desktop calibration failed");
 
     const initialTarget = await target(), initialWitness = await witness();
     const strictText = "background AX write";
@@ -96,9 +137,11 @@ export async function testBackgroundDesktop({ root, tmp, baseId, launch, until, 
         ["perform_secondary_action", { element_index: textField.id, action: "Raise" }],
       ]) await refused(name, { app: targetID, ...args });
     });
-    const edited = await until(witness, s => s.primaryText === "A" + sent + "|Z", "Foreground typing was lost, duplicated or redirected");
+    const insertion = initialWitness.selectionStart;
+    const expectedText = initialWitness.primaryText.slice(0, insertion) + sent + initialWitness.primaryText.slice(insertion);
+    const edited = await until(witness, s => s.primaryText === expectedText, "Foreground typing was lost, duplicated or redirected");
     const strictTarget = await target();
-    assert.equal(edited.selectionStart, 1 + sent.length);
+    assert.equal(edited.selectionStart, insertion + sent.length);
     assert.equal(edited.selectionLength, 0);
     assert.equal(strictTarget.activations, initialTarget.activations, "Background target briefly activated");
     assert.equal(edited.deactivations, initialWitness.deactivations, "Foreground witness lost focus");
@@ -115,26 +158,12 @@ export async function testBackgroundDesktop({ root, tmp, baseId, launch, until, 
     const quietKeys = await whileTyping("Second document behind", async () => {
       const created = await command(targetApp, target, "create-behind");
       assert.equal(created.secondaryFrame.length, 4);
-      originalFrame = created.secondaryFrame;
       const state = await snapshot("get_app_state", { app: targetID });
       activeTitle = state.windowTitle;
       const set = (await call("set_value", { app: targetID, element_index: "secondaryField", value: "agent work" })).structuredContent;
       writeOutcome = set.ok ? "updated" : set.error.code;
       if (set.ok) await until(target, s => s.secondaryText === "agent work", "Second-document write reported success without effect");
-      const [x, y, width, height] = originalFrame;
-      const move = async (a, b) => run(probe, ["--move", String(targetApp.pid), "Agent document", String(a), String(b)]);
-      try {
-        await move(x + 32, y + 24);
-        const moved = await until(target, s => s.secondaryFrame[0] === x + 32 && s.secondaryFrame[1] === y + 24,
-          "AppKit did not observe the requested cross-process AX window move");
-        movedFrame = moved.secondaryFrame;
-        assert.deepEqual(movedFrame, [x + 32, y + 24, width, height]);
-      } finally {
-        await move(x, y);
-        const restored = await until(target, s => JSON.stringify(s.secondaryFrame) === JSON.stringify(originalFrame),
-          "Second document did not recover its exact original frame");
-        restoredFrame = restored.secondaryFrame;
-      }
+      ({ originalFrame, movedFrame, restoredFrame } = await moveAndRestore("Agent document", "secondaryFrame"));
     });
     const afterQuiet = await witness(), targetAfterQuiet = await target();
     assert.deepEqual(targetAfterQuiet.primaryFrame, strictTarget.primaryFrame, "Original document moved");

@@ -82,6 +82,39 @@ for malformed in [JSONValue.string("true"), .number(1), .null] {
 `);
 });
 
+test("strict background writes require corroborated, nonconflicting foreground evidence", {
+  skip: process.platform !== "darwin",
+}, async () => {
+  await checkSwift("ComputerUseNativeHelper", String.raw`
+let target: pid_t = 10, witness: pid_t = 20, other: pid_t = 30
+func observed(_ workspace: pid_t?, _ app: pid_t?, _ element: pid_t?, _ window: pid_t?, active: Bool = false) -> Bool {
+  ForegroundObservation(workspace: workspace, focusedApp: app, focusedElement: element, windowOwner: window)
+    .verifiesBackground(target: target, targetActive: active)
+}
+precondition(observed(witness, witness, witness, witness))
+precondition(observed(witness, nil, nil, witness))   // AX system-wide focus unavailable on a hosted desktop
+precondition(observed(witness, nil, witness, nil))   // No visible normal-level window
+precondition(observed(witness, witness, nil, nil))
+precondition(!observed(witness, nil, nil, nil))
+precondition(!observed(nil, witness, witness, witness))
+precondition(!observed(witness, witness, witness, witness, active: true))
+precondition(!observed(target, target, target, target))
+precondition(!observed(witness, target, nil, witness))
+precondition(!observed(witness, nil, target, witness))
+precondition(!observed(witness, witness, nil, target))
+precondition(!observed(witness, nil, other, witness))
+let normal = Int(CGWindowLevelForKey(.normalWindow))
+func row(_ pid: pid_t, _ layer: Int, _ alpha: Double) -> [String: Any] {
+  [kCGWindowOwnerPID as String: pid, kCGWindowLayer as String: layer, kCGWindowAlpha as String: alpha]
+}
+precondition(visibleFrontWindowOwner([row(other, normal + 3, 1), row(target, normal, 0),
+  row(witness, normal, 1), row(target, normal, 1)]) == witness)
+// Never borrow the owner of a window behind a front normal window with an unknown owner.
+precondition(visibleFrontWindowOwner([[kCGWindowLayer as String: normal, kCGWindowAlpha as String: 1],
+  row(witness, normal, 1)]) == nil)
+`);
+});
+
 test("Stage Manager rejects enlarged, padded, cropped, and incomplete ScreenCaptureKit frames", {
   skip: process.platform !== "darwin",
 }, async () => {
