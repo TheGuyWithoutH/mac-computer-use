@@ -32,7 +32,7 @@ export async function testWindowDesktop({ root, tmp, baseId, launch, until, stat
   const client = new Client({ name: "hosted-window-acceptance", version: "1" });
   const transport = new StdioClientTransport({ command: process.execPath, args: [path.join(root, "dist/cli.js"), "server"],
     env: { ...process.env, COMPUTER_USE_BACKEND: "native" }, stderr: "inherit" });
-  let lastSnapshot;
+  let lastSnapshot, lastWarnings;
   const call = async (name, args) => client.callTool({ name, arguments: { app, ...args } });
   async function ok(name, args) {
     const response = await call(name, args);
@@ -49,6 +49,7 @@ export async function testWindowDesktop({ root, tmp, baseId, launch, until, stat
     const result = await ok("get_app_state", args);
     assert.equal(result.snapshot?.windowId, args.window_id, "Snapshot identified a different document");
     lastSnapshot = result.snapshot;
+    lastWarnings = result.warnings;
     return result;
   }
   async function observeUntil(args, predicate, reason) {
@@ -153,6 +154,12 @@ export async function testWindowDesktop({ root, tmp, baseId, launch, until, stat
     const controls = lastSnapshot?.elements?.map(({ index, role, title, description, value, enabled }) =>
       [index, role, title, description, value, enabled]);
     console.error("Window and panel fixture state:", JSON.stringify(await oracle()));
+    if (lastSnapshot) {
+      const elements = lastSnapshot.elements;
+      console.error("Picker lookup:", JSON.stringify({ totalElements: elements.length, warnings: lastWarnings,
+        beta: fileControl(elements) ?? null, confirm: openButton(elements) ?? null,
+        namedFileControls: elements.filter(e => [e.title, e.description, e.value].some(v => typeof v === "string" && /^(alpha|beta)(\.txt)?$/i.test(v))) }));
+    }
     console.error("Last MCP controls:", JSON.stringify(controls)?.slice(0, 10000));
     try {
       const { stdout } = await run(probe, ["--ax", String(child.pid)], { maxBuffer: 4 * 1024 * 1024 });
@@ -167,6 +174,15 @@ export async function testWindowDesktop({ root, tmp, baseId, launch, until, stat
     } catch (diagnostic) { console.error("Independent AX diagnostic:", diagnostic.message); }
     throw error;
   } finally {
-    if (connected) await client.close();
+    try {
+      if (connected) await client.close();
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) {
+        const exited = new Promise(resolve => child.once("exit", resolve));
+        const timeout = setTimeout(() => child.kill(), 2000);
+        child.stdin.end();
+        try { await exited; } finally { clearTimeout(timeout); }
+      }
+    }
   }
 }

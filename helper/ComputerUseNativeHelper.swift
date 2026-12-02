@@ -1666,6 +1666,32 @@ func shouldPresentElement(_ element: AXUIElement) -> Bool {
   return true
 }
 
+// Column view exposes every folder on the path as an AXScrollArea, starting at
+// the disk root. Visit the current directory and the sheet's own controls while
+// the bounded snapshot still has room. Index lookup uses this same ordering.
+func orderedSheetChildren<Element>(parent: String?, children: [Element], role: (Element) -> String?) -> [Element] {
+  if parent == kAXBrowserRole as String { return Array(children.reversed()) }
+  let first: (String?) -> Bool
+  switch parent {
+  case "AXSheet":
+    first = { $0 != "AXSplitGroup" && $0 != kAXGroupRole as String && $0 != kAXScrollAreaRole as String }
+  case "AXSplitGroup":
+    first = { $0 == kAXBrowserRole as String || $0 == "AXSplitGroup" }
+  default: return children
+  }
+  let ranked = children.map { (element: $0, first: first(role($0))) }
+  return ranked.filter(\.first).map(\.element) + ranked.filter { !$0.first }.map(\.element)
+}
+
+func sheetChildren(of element: AXUIElement) -> [AXUIElement] {
+  let role = axString(element, kAXRoleAttribute as String)
+  if role == kAXListRole as String || role == kAXOutlineRole as String || role == kAXTableRole as String {
+    let visible = axElementArray(element, kAXVisibleChildrenAttribute as String)
+    if !visible.isEmpty { return visible }
+  }
+  return orderedSheetChildren(parent: role, children: axChildren(element)) { axString($0, kAXRoleAttribute as String) }
+}
+
 func walkPresentedAXTree(
   root: AXUIElement,
   maxDepth: Int = 12,
@@ -1677,13 +1703,14 @@ func walkPresentedAXTree(
   var usedIDs: [String: Int] = [:]
   var warnings: [String] = []
   var ancestors: [AXUIElement] = []
+  let isSheet = axString(root, kAXRoleAttribute as String) == kAXSheetRole as String
 
   func walk(_ element: AXUIElement, depth: Int, presentedDepth: Int) {
     if nextIndex >= maxPresentedElements || depth > maxDepth {
       return
     }
 
-    let children = axChildren(element)
+    let children = isSheet ? sheetChildren(of: element) : axChildren(element)
     if children.count > maxChildrenPerNode {
       warnings.append("Accessibility tree truncated for large child lists.")
     }
@@ -1708,6 +1735,9 @@ func walkPresentedAXTree(
   }
 
   walk(root, depth: 0, presentedDepth: 0)
+  if nextIndex >= maxPresentedElements {
+    warnings.append("Accessibility tree reached its limit of \(maxPresentedElements) presented elements.")
+  }
   return warnings
 }
 
@@ -3116,8 +3146,10 @@ func clickWindowElement(_ path: [AXUIElement], inSheet: Bool) throws -> AXError 
       return AXUIElementPerformAction(path[index], action as CFString)
     }
     // Table cells may also claim to be selectable. Prefer the row that represents the file.
-    for role in [kAXRowRole as String, "AXListItem", kAXCellRole as String, "AXImage"] {
-      guard let index = roles.lastIndex(of: role) else { continue }
+    for role in [kAXRowRole as String, "AXListItem", kAXGroupRole as String, kAXCellRole as String, "AXImage"] {
+      guard let index = roles.indices.last(where: {
+        roles[$0] == role && (role != kAXGroupRole as String || ($0 > 0 && roles[$0 - 1] == kAXListRole as String))
+      }) else { continue }
       let item = path[index]
       if axIsSettable(item, kAXSelectedAttribute as String) {
         return AXUIElementSetAttributeValue(item, kAXSelectedAttribute as CFString, kCFBooleanTrue)
@@ -3128,6 +3160,7 @@ func clickWindowElement(_ path: [AXUIElement], inSheet: Bool) throws -> AXError 
       if index > 0, axIsSettable(path[index - 1], kAXSelectedChildrenAttribute as String) {
         return AXUIElementSetAttributeValue(path[index - 1], kAXSelectedChildrenAttribute as CFString, [item] as CFArray)
       }
+      if let action = primaryAXAction(for: item) { return AXUIElementPerformAction(item, action as CFString) }
     }
   }
   guard let action = primaryAXAction(for: element) else {

@@ -158,6 +158,7 @@ try {
   const permissions = await backend.checkPermissions();
   assert.ok(permissions.ok && permissions.data.accessibility && permissions.data.screenRecording,
     "Desktop acceptance needs Accessibility and Screen Recording in this launch context. Run mac-use doctor.");
+  await testWindowDesktop({ root, tmp, baseId, launch, until, status, run });
   await run("swiftc", [path.join(root, "test/fixtures/AcceptanceWindow.swift"), "-o", path.join(tmp, "fixture")]);
   const { stdout: pid } = await run("pgrep", ["-P", String(process.pid), "-f", "ComputerUseNativeHelper"]);
   const { stdout: count } = await run(path.join(tmp, "fixture"), ["--screens"]);
@@ -166,7 +167,6 @@ try {
     await testDisplay(screen, pid.trim());
   }
   await testBackgroundDesktop({ root, tmp, baseId, launch, until, status, run });
-  await testWindowDesktop({ root, tmp, baseId, launch, until, status, run });
 } finally {
   backend.close();
   for (const child of processes) child.kill();

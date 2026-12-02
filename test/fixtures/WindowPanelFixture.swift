@@ -157,6 +157,10 @@ final class Document: NSObject {
       "presses": presses, "openRequests": openRequests, "completions": completions, "result": result,
       "panelRequested": panel != nil, "sheetCount": window.sheets.count]
     if let sheet = window.attachedSheet { state["attachedSheetID"] = sheet.windowNumber }
+    if let panel {
+      state["requestedDirectory"] = directory.path
+      state["panelDirectory"] = panel.directoryURL?.path
+    }
     return state
   }
 }

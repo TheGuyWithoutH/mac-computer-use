@@ -8,6 +8,15 @@ test("exact AX/CG window matching rejects ambiguous siblings, stale refs and mal
 }, async () => {
   const helper = await readFile(new URL("../helper/ComputerUseNativeHelper.swift", import.meta.url), "utf8");
   const fixture = String.raw`
+// The hosted NSOpenPanel exposed two direct confirmation buttons after an AXSplitGroup.
+func sheetChildOrder(parent: String, childRoles: [String]) -> [Int] {
+  orderedSheetChildren(parent: parent, children: Array(childRoles.indices)) { childRoles[$0] }
+}
+let sheetRoles = ["AXSplitGroup", "AXStaticText", "AXGroup", "AXMenuButton", "AXButton", "AXButton"]
+precondition(sheetChildOrder(parent: "AXSheet", childRoles: sheetRoles) == [1, 3, 4, 5, 0, 2])
+precondition(sheetChildOrder(parent: "AXSplitGroup", childRoles: ["AXScrollArea", "AXSplitter", "AXSplitGroup"]) == [2, 0, 1])
+precondition(sheetChildOrder(parent: "AXBrowser", childRoles: ["AXScrollArea", "AXScrollArea", "AXScrollArea"]) == [2, 1, 0])
+precondition(sheetChildOrder(parent: "AXWindow", childRoles: sheetRoles) == Array(sheetRoles.indices))
 let b = BoundsPayload(x: 100, y: 120, width: 400, height: 300)
 func window(_ id: CGWindowID, _ title: String?, dx: CGFloat = 0) -> WindowEntry {
   WindowEntry(pid: 12, windowID: id, ownerName: "Fixture", title: title,
