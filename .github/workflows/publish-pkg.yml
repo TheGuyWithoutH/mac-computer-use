@@ -36,7 +36,8 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          # Node 24 includes npm 11 with GitHub OIDC publishing support.
+          node-version: "24"
           registry-url: "https://registry.npmjs.org"
           cache: "npm"
 
