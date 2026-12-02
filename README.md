@@ -78,6 +78,10 @@ If you are running from a local checkout instead of a global install:
 }
 ```
 
+## Keep working while the agent runs
+
+Set `"env": { "MAC_USE_FOCUS_POLICY": "background-only" }` in the `computer-use` MCP server configuration. The native helper can inspect another app quietly and replace a writable field’s value. It declines clicks, keyboard input and other actions that can interrupt you. To use the mode for one call, pass `background_only: true`. [Supported operations](./BACKGROUND.md#background-only-mode)
+
 ## Try it with Calculator
 
 Open Calculator and keep another app in front. Ask your MCP client to inspect Calculator, find a digit button in the returned Accessibility tree, and press that button once using its element ID. The next snapshot shows the display value and the window screenshot. This gives you an observable result and lets you see whether your original app kept focus. [How each tool handles focus](./BACKGROUND.md)
@@ -281,4 +285,4 @@ The current npm package builds the Swift helpers on the user's Mac. The next pac
 
 ## Testing
 
-Run `npm run check`, `npm test` and `node scripts/test-packed.mjs` to typecheck, exercise the helper, and start both installed launchers from an unrelated directory. For a full desktop check, run `npm run build` and `node scripts/test-desktop.mjs` in a logged-in macOS session with Accessibility and Screen Recording enabled. The desktop test opens two temporary windows and checks the actual button count, entered text, scroll position, drag events and foreground app.
+Run `npm run check`, `npm test` and `node scripts/test-packed.mjs` to typecheck, exercise the helper, and start both installed launchers from an unrelated directory. The hosted release workflow runs the desktop test on a disposable Mac. To reproduce it, use a disposable logged-in desktop with Accessibility and Screen Recording enabled. Run `npm run build` and `MAC_USE_DISPOSABLE_DESKTOP=1 node scripts/test-desktop.mjs`. The fixture sends real keystrokes to the active window and records exactly which document receives them.

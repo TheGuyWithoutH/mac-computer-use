@@ -5,10 +5,12 @@ import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 
 import type { ComputerUseToolResult } from "./contract.js";
+import { backgroundOnlyByDefault } from "./backend.js";
 import type {
   ClickParams,
   ComputerUseBackend,
   DragParams,
+  FocusPolicyParams,
   GetAppStateParams,
   ListAppsParams,
   PerformSecondaryActionParams,
@@ -37,49 +39,50 @@ interface HelperSession {
 }
 
 export class NativeHelperBackend implements ComputerUseBackend {
+  private readonly backgroundOnly = backgroundOnlyByDefault();
   private session: HelperSession | null = null;
   private closeGeneration = 0;
   private nextId = 0;
   private helperReady: Promise<string> | null = null;
 
-  async checkPermissions(): Promise<ComputerUseToolResult> {
-    return this.send("check_permissions", {});
+  async checkPermissions(params: FocusPolicyParams = {}): Promise<ComputerUseToolResult> {
+    return this.send("check_permissions", params);
   }
 
-  async listApps(_params: ListAppsParams): Promise<ComputerUseToolResult> {
-    return this.send("list_apps", {});
+  async listApps(params: ListAppsParams): Promise<ComputerUseToolResult> {
+    return this.send("list_apps", params);
   }
 
   async getAppState(params: GetAppStateParams): Promise<ComputerUseToolResult> {
-    return this.send("get_app_state", params as unknown as Record<string, unknown>);
+    return this.send("get_app_state", params);
   }
 
-  async click(_params: ClickParams): Promise<ComputerUseToolResult> {
-    return this.send("click", _params as unknown as Record<string, unknown>);
+  async click(params: ClickParams): Promise<ComputerUseToolResult> {
+    return this.send("click", params);
   }
 
-  async drag(_params: DragParams): Promise<ComputerUseToolResult> {
-    return this.send("drag", _params as unknown as Record<string, unknown>);
+  async drag(params: DragParams): Promise<ComputerUseToolResult> {
+    return this.send("drag", params);
   }
 
-  async typeText(_params: TypeTextParams): Promise<ComputerUseToolResult> {
-    return this.send("type_text", _params as unknown as Record<string, unknown>);
+  async typeText(params: TypeTextParams): Promise<ComputerUseToolResult> {
+    return this.send("type_text", params);
   }
 
-  async pressKey(_params: PressKeyParams): Promise<ComputerUseToolResult> {
-    return this.send("press_key", _params as unknown as Record<string, unknown>);
+  async pressKey(params: PressKeyParams): Promise<ComputerUseToolResult> {
+    return this.send("press_key", params);
   }
 
-  async setValue(_params: SetValueParams): Promise<ComputerUseToolResult> {
-    return this.send("set_value", _params as unknown as Record<string, unknown>);
+  async setValue(params: SetValueParams): Promise<ComputerUseToolResult> {
+    return this.send("set_value", params);
   }
 
-  async scroll(_params: ScrollParams): Promise<ComputerUseToolResult> {
-    return this.send("scroll", _params as unknown as Record<string, unknown>);
+  async scroll(params: ScrollParams): Promise<ComputerUseToolResult> {
+    return this.send("scroll", params);
   }
 
-  async performSecondaryAction(_params: PerformSecondaryActionParams): Promise<ComputerUseToolResult> {
-    return this.send("perform_secondary_action", _params as unknown as Record<string, unknown>);
+  async performSecondaryAction(params: PerformSecondaryActionParams): Promise<ComputerUseToolResult> {
+    return this.send("perform_secondary_action", params);
   }
 
   close(): void {
@@ -89,13 +92,15 @@ export class NativeHelperBackend implements ComputerUseBackend {
     }
   }
 
-  private async send(method: HelperMethod, params: Record<string, unknown>): Promise<ComputerUseToolResult> {
+  private async send(method: HelperMethod, params: FocusPolicyParams): Promise<ComputerUseToolResult> {
     const generation = this.closeGeneration;
     const helperBinary = await this.ensureHelperBinary();
     if (generation !== this.closeGeneration) throw new Error("Native helper was closed.");
     const session = this.ensureChild(helperBinary);
     const id = `req_${++this.nextId}`;
-    const request: HelperRequest = { id, method, params };
+    const request: HelperRequest = {
+      id, method, params: this.backgroundOnly ? { ...params, background_only: true } : { ...params },
+    };
     const line = JSON.stringify(request) + "\n";
     return new Promise<ComputerUseToolResult>((resolve, reject) => {
       session.pending.set(id, { resolve, reject });

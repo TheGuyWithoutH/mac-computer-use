@@ -8,13 +8,12 @@ if Array(CommandLine.arguments.dropFirst()) == ["--check-permission"] {
   exit(0)
 }
 
-_ = NSApplication.shared
-
 struct CaptureRequest {
   let pid: pid_t
   let windowID: CGWindowID?
   let title: String?
   let verifiedSize: CGSize?
+  let backgroundOnly: Bool
 }
 
 func parseArguments() -> CaptureRequest? {
@@ -22,6 +21,7 @@ func parseArguments() -> CaptureRequest? {
   var windowID: CGWindowID?
   var title: String?
   var verifiedSize: CGSize?
+  var backgroundOnly = false
 
   var index = 1
   while index < CommandLine.arguments.count {
@@ -45,6 +45,8 @@ func parseArguments() -> CaptureRequest? {
         return nil
       }
       title = CommandLine.arguments[index]
+    case "--background-only":
+      backgroundOnly = true
     case "--verify-size":
       guard index + 2 < CommandLine.arguments.count,
         let width = Double(CommandLine.arguments[index + 1]), let height = Double(CommandLine.arguments[index + 2]),
@@ -61,7 +63,7 @@ func parseArguments() -> CaptureRequest? {
     return nil
   }
 
-  return CaptureRequest(pid: pid, windowID: windowID, title: title, verifiedSize: verifiedSize)
+  return CaptureRequest(pid: pid, windowID: windowID, title: title, verifiedSize: verifiedSize, backgroundOnly: backgroundOnly)
 }
 
 func pngData(from image: CGImage) -> Data? {
@@ -160,7 +162,18 @@ func fail(_ message: String) -> Never {
 }
 
 guard let request = parseArguments() else {
-  fail("usage: WindowCaptureHelper --pid <pid> [--window-id <id>] [--title <title>] [--verify-size <width> <height>]")
+  fail("usage: WindowCaptureHelper --pid <pid> [--window-id <id>] [--title <title>] [--verify-size <width> <height>] [--background-only]")
+}
+
+if request.backgroundOnly {
+  // Capture must not open a Screen Recording permission prompt or activate the capture process.
+  guard CGPreflightScreenCaptureAccess() else { fail("Screen Recording permission is missing") }
+  let app = NSApplication.shared
+  guard app.activationPolicy() == .prohibited || app.setActivationPolicy(.prohibited) else {
+    fail("Unable to prohibit capture helper activation")
+  }
+} else {
+  _ = NSApplication.shared
 }
 
 let contentSemaphore = DispatchSemaphore(value: 0)

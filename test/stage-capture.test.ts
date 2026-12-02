@@ -30,6 +30,15 @@ let direct = captureStageThumbnail(tile, displays: [testDisplay], readFullSize: 
   capture: { _ in fatalError("Unexpected second capture") })
 precondition(direct.image != nil && direct.warning == nil)
 
+// Background-only callers may read a verified full-size frame but must never reveal the stage.
+for image in [fixtureImage, nil] {
+  let quiet = captureStageThumbnail(tile, displays: [testDisplay], backgroundOnly: true, readFullSize: { image },
+    materialize: { fatalError("Background-only mode must leave the current stage alone") },
+    capture: { _ in fatalError("Background-only mode must not capture a materialized window") })
+  precondition(quiet.entry.windowID == tile.windowID && (quiet.image == nil) == (image == nil))
+  precondition((quiet.warning != nil) == (image == nil))
+}
+
 var steps: [String] = []
 let revealed = captureStageThumbnail(tile, displays: [testDisplay], readFullSize: {
   steps.append("read"); return nil
@@ -49,6 +58,26 @@ for unchanged in [tile, movedTile, nil] {
   let stillSmall = captureStageThumbnail(tile, displays: [testDisplay], readFullSize: { nil },
     materialize: { unchanged }, capture: { _ in fatalError("Thumbnail must not become a screenshot") })
   precondition(stillSmall.image == nil && stillSmall.warning?.contains("thumbnail-sized") == true)
+}
+`);
+});
+
+test("native background-only requests refuse input before target lookup and validation", {
+  skip: process.platform !== "darwin",
+}, async () => {
+  await checkSwift("ComputerUseNativeHelper", String.raw`
+for method in ["click", "drag", "type_text", "press_key", "perform_secondary_action", "scroll", "future_action"] {
+  let request = Request(id: "1", method: method, params: ["background_only": .bool(true)])
+  guard let result = backgroundOnlyResult(request) else { fatalError("Allowed a foreground path for \(method)") }
+  precondition(!result.ok && result.toolName == method && result.error?.code == "requires_foreground")
+  precondition(result.error?.retryable == false)
+}
+for legacy in [[:], ["background_only": JSONValue.bool(false)]] {
+  precondition(backgroundOnlyResult(Request(id: "1", method: "click", params: legacy)) == nil)
+}
+for malformed in [JSONValue.string("true"), .number(1), .null] {
+  let request = Request(id: "1", method: "click", params: ["background_only": malformed])
+  precondition(backgroundOnlyResult(request)?.error?.code == "unsupported_action")
 }
 `);
 });
