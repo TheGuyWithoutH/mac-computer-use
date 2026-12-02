@@ -12,7 +12,7 @@ The native helper can read and act on many Accessibility (AX) elements while you
 | Coordinate clicks, right clicks, multiple clicks, `drag`, `scroll` | Use system pointer events and can interrupt work in the target app. The helper brings it forward and checks which process has focus before dispatch. Scrolling requires a scrollable ancestor in the AX tree. |
 | `type_text`, `press_key` | Wait for the target to take focus and send key events to its process ID. Typing preserves the current selection and inserts literal Unicode text into the active control. Use `set_value` when replacing all of a settable field’s contents is appropriate. |
 
-After a foreground fallback, the helper tries to restore the previous app if the target still holds focus. The target app can also open a window or change focus in response to an AX action. Treat window movement, menu tracking, and keyboard shortcuts as app-specific.
+If an AX action or a foreground fallback activates the target, the helper tries to restore the prior app. It checks again after the refreshed snapshot and leaves other foreground apps alone. The target app can also open a window or change focus in response to an AX action. Treat window movement, menu tracking, and keyboard shortcuts as app-specific.
 
 ## Choosing and verifying a target
 

@@ -61,8 +61,11 @@ async function testDisplay(screen, helperPID) {
   const act = (method, params) => action(method, { app, ...params });
   await launch(app, [String(screen), helperPID]);
   await launch(witness, ["0", helperPID, "--foreground-witness"]);
+  const target = () => status(app);
+  await until(target, s => s.front === witness, "Foreground witness failed to become active");
   const inventory = await backend.listApps({});
   assert.ok(inventory.ok && inventory.data.apps.some(item => item.bundleId === app));
+  assert.equal((await target()).front, witness, "list_apps changed focus");
   const result = await act("getAppState", {});
   assert.equal(Buffer.from(result.artifacts.screenshotBase64, "base64").subarray(1, 4).toString(), "PNG");
   const png = Buffer.from(result.artifacts.screenshotBase64, "base64");
@@ -75,15 +78,25 @@ async function testDisplay(screen, helperPID) {
   }, "Visible helper overlay is on the wrong window/display");
   assert.equal(png.readUInt32BE(16), observed.width);
   assert.equal(png.readUInt32BE(20), observed.height);
+  assert.equal((await target()).front, witness, "get_app_state changed focus");
   const picture = path.join(tmp, "target.png");
   await writeFile(picture, png);
-  await run(path.join(tmp, "fixture"), ["--pixel", picture, String(observed.probeX), String(observed.probeY)]);
+  await run(path.join(tmp, "fixture"), ["--pixel", picture, String(observed.probeX), String(observed.probeY), "teal"]);
+  await run(path.join(tmp, "fixture"), ["--pixel", picture, String(observed.probeX + 40), String(observed.probeY), "red"]);
+  const tip = { x: observed.overlay.X + observed.overlay.Width / 2, y: observed.overlay.Y + observed.overlay.Height / 2 };
+  const expectedTips = [
+    [observed.windowX + observed.fieldX, observed.windowY + observed.fieldY],
+    [observed.windowX + observed.width / 2, observed.windowY + observed.height / 2],
+  ];
+  assert.ok(expectedTips.some(([x, y]) => Math.hypot(tip.x - x, tip.y - y) <= 2),
+    "Cursor tip missed the observed field/window center: " + JSON.stringify({tip, expectedTips}));
   const elements = result.snapshot.elements;
   const button = elements.find(el => el.id === "countButton") ?? elements.find(el => el.role === "AXButton" && (el.title === "Count press" || el.description === "Count press"));
   const field = elements.find(el => el.role === "AXTextField");
   const scroll = elements.find(el => el.role === "AXScrollArea");
   assert.ok(button && field && scroll, "Fixture accessibility controls missing: " + JSON.stringify(elements.map(({id, role}) => [id, role])));
-  const target = () => status(app);
+  assert.equal((await target()).front, witness, "Pixel inspection changed focus");
+  await until(target, s => s.front === witness, "Setup or read-only snapshot took focus before the semantic click");
   await act("click", { element_index: button.id ?? button.index });
   await until(target, s => s.presses === 1 && s.front === witness, "Background button press or focus check failed");
   await act("performSecondaryAction", { action: "Press", element_index: button.index });

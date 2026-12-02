@@ -19,8 +19,9 @@ enum CursorPulse {
 }
 
 final class OverlayCursorView: NSView {
-  private let drawingInset = CGPoint(x: 30, y: 30)
-  private let scaleAnchor = CGPoint(x: 30.35, y: 48.31)
+  // Rotation, scaling, pulse feedback and native window placement share the tip.
+  static let hotspot = CGPoint(x: 48, y: 48)
+  private var scaleAnchor: CGPoint { Self.hotspot }
 
   var pulseKind: CursorPulse = .click
   var pulseAlpha: CGFloat = 0 {
@@ -74,71 +75,44 @@ final class OverlayCursorView: NSView {
     transform.translateX(by: -scaleAnchor.x, yBy: -scaleAnchor.y)
     transform.concat()
 
-    let shadowPath = roundedPointerPath(inset: 1.0)
-
-    NSGraphicsContext.saveGraphicsState()
-    let glow = NSShadow()
-    glow.shadowBlurRadius = pressed ? 2 : 4
-    glow.shadowOffset = NSSize(width: 0, height: -1)
-    glow.shadowColor = NSColor(calibratedWhite: 0.0, alpha: pressed ? 0.38 : 0.28)
-    glow.set()
-    NSColor(calibratedWhite: 1.0, alpha: 0.7).setStroke()
-    shadowPath.lineWidth = 3
-    shadowPath.lineJoinStyle = .round
-    shadowPath.lineCapStyle = .round
-    shadowPath.stroke()
-    NSGraphicsContext.restoreGraphicsState()
-
-    let arrow = roundedPointerPath(inset: 0)
-
-    let fillAlpha: CGFloat = pressed ? 0.84 : 0.73
-    NSColor(calibratedWhite: 0.10, alpha: fillAlpha).setFill()
-    arrow.fill()
-
-    NSColor(calibratedWhite: 1.0, alpha: pressed ? 0.94 : 0.86).setStroke()
-    arrow.lineWidth = pressed ? 2.2 : 2.0
-    arrow.lineJoinStyle = .round
-    arrow.lineCapStyle = .round
-    arrow.stroke()
+    // A single contour gives the rounded point and its two lobes an even rim.
+    let arrow = roundedPointerPath()
+    if let context = NSGraphicsContext.current?.cgContext {
+      context.setShadow(offset: CGSize(width: 0, height: -0.75), blur: 2,
+                        color: CGColor(gray: 0, alpha: 0.32))
+      context.beginTransparencyLayer(auxiliaryInfo: nil)
+      context.saveGState()
+      arrow.addClip()
+      NSColor(calibratedWhite: pressed ? 0.21 : 0.30, alpha: 0.86).setFill()
+      arrow.fill()
+      NSColor(calibratedWhite: 0.98, alpha: 0.96).setStroke()
+      arrow.lineWidth = 2.5
+      arrow.lineJoinStyle = .round
+      arrow.stroke()
+      context.restoreGState()
+      context.endTransparencyLayer()
+    }
     NSGraphicsContext.restoreGraphicsState()
   }
 
-  private func roundedPointerPath(inset: CGFloat) -> NSBezierPath {
-    let path = NSBezierPath()
-    let scale = (22.0 - (inset * 2.0)) / 39.0
-    let offsetX = drawingInset.x + inset
-    let offsetY = drawingInset.y + inset
+  private func roundedPointerPath() -> NSBezierPath {
+    // Point units from the leading edge of the upper-left rounded corner.
+    // The same coordinate space is used on standard and Retina displays.
     func point(_ x: CGFloat, _ y: CGFloat) -> NSPoint {
-      NSPoint(x: offsetX + (x * scale), y: offsetY + ((39.0 - y) * scale))
+      NSPoint(x: scaleAnchor.x + x, y: scaleAnchor.y - y)
     }
-
-    path.move(to: point(6.5338, 33.7802))
-    path.line(to: point(0.617737, 6.56569))
-    path.curve(
-      to: point(6.53598, 0.611297),
-      controlPoint1: point(-0.152622, 3.02196),
-      controlPoint2: point(2.98763, -0.137475)
-    )
-    path.line(to: point(33.93, 6.39198))
-    path.curve(
-      to: point(35.1843, 15.7308),
-      controlPoint1: point(38.5345, 7.36361),
-      controlPoint2: point(39.3692, 13.5787)
-    )
-    path.line(to: point(23.7471, 21.6122))
-    path.curve(
-      to: point(21.5782, 23.7895),
-      controlPoint1: point(22.8135, 22.0923),
-      controlPoint2: point(22.0547, 22.854)
-    )
-    path.line(to: point(15.8751, 34.9872))
-    path.curve(
-      to: point(6.5338, 33.7802),
-      controlPoint1: point(13.7419, 39.1757),
-      controlPoint2: point(7.53229, 38.3733)
-    )
+    let path = NSBezierPath()
+    path.move(to: point(0, 0))
+    path.curve(to: point(3.55, -0.48), controlPoint1: point(0.82, -0.86), controlPoint2: point(2.20, -0.95))
+    path.line(to: point(17.00, 4.20))
+    path.curve(to: point(17.30, 9.94), controlPoint1: point(20.26, 5.32), controlPoint2: point(20.50, 8.50))
+    path.line(to: point(12.55, 12.10))
+    path.curve(to: point(12.12, 12.54), controlPoint1: point(12.34, 12.20), controlPoint2: point(12.22, 12.34))
+    path.line(to: point(9.65, 17.55))
+    path.curve(to: point(4.03, 17.17), controlPoint1: point(8.21, 20.48), controlPoint2: point(5.08, 20.29))
+    path.line(to: point(-0.65, 3.35))
+    path.curve(to: point(0, 0), controlPoint1: point(-1.10, 1.96), controlPoint2: point(-0.83, 0.84))
     path.close()
-
     return path
   }
 }
@@ -147,7 +121,7 @@ final class OverlayCursorController {
   static let shared = OverlayCursorController()
 
   private let size = CGSize(width: 96, height: 96)
-  private let hotspot = CGPoint(x: 30.35, y: 48.31)
+  private let hotspot = OverlayCursorView.hotspot
   private let idleHideDelay: TimeInterval = 8
   private let defaultCursorDirection: CGFloat = (3 * .pi) / 4
   private var showing = false
@@ -1160,16 +1134,30 @@ func resolveWindowEntry(_ ref: String) -> WindowEntry? {
 }
 
 func windowInfo(for pid: pid_t) -> WindowEntry? {
-  windowEntries()
-    .filter { $0.pid == pid }
-    .max {
-      let leftArea = $0.bounds.width * $0.bounds.height
-      let rightArea = $1.bounds.width * $1.bounds.height
-      if leftArea == rightArea {
-        return $0.windowID < $1.windowID
-      }
-      return leftArea < rightArea
+  let candidates = windowEntries().filter { $0.pid == pid }
+  guard candidates.count > 1 else { return candidates.first }
+  let focused = runningApp(for: pid).map(axRootElement(for:))
+  return selectWindow(candidates, focusedBounds: focused.flatMap(axBounds),
+                      focusedTitle: focused.flatMap { axString($0, kAXTitleAttribute as String) })
+}
+
+func selectWindow(_ candidates: [WindowEntry], focusedBounds: BoundsPayload?, focusedTitle: String?) -> WindowEntry? {
+  if let bounds = focusedBounds {
+    let matches = candidates.filter {
+      abs($0.bounds.minX - bounds.x) <= 1 && abs($0.bounds.minY - bounds.y) <= 1 &&
+      abs($0.bounds.width - bounds.width) <= 1 && abs($0.bounds.height - bounds.height) <= 1
     }
+    if let match = matches.first(where: { $0.title == focusedTitle }) ?? matches.first { return match }
+  }
+  if let title = focusedTitle, !title.isEmpty {
+    let matches = candidates.filter { $0.title == title }
+    if matches.count == 1 { return matches[0] }
+  }
+  return candidates.max {
+    let leftArea = $0.bounds.width * $0.bounds.height
+    let rightArea = $1.bounds.width * $1.bounds.height
+    return leftArea == rightArea ? $0.windowID < $1.windowID : leftArea < rightArea
+  }
 }
 
 func resolvedWindowInfo(appRef: String) -> WindowEntry? {
@@ -1197,26 +1185,44 @@ func revealObservationPoint(entry: WindowEntry?, point: CGPoint, wiggle: Bool = 
 }
 
 func revealObservationPoint(appRef: String, entry: WindowEntry? = nil, wiggle: Bool = true) {
-  if let app = resolveApp(appRef),
-    let focused = preferredKeyboardFocusElement(for: app),
-    let bounds = axBounds(focused)
-  {
-    revealObservationPoint(
-      entry: entry ?? windowInfo(for: app.processIdentifier),
-      point: keyboardFocusPoint(for: focused, bounds: bounds),
-      wiggle: wiggle
-    )
-    return
+  guard let targetEntry = entry ?? resolvedWindowInfo(appRef: appRef) else { return }
+  var point = windowCenter(targetEntry)
+  if let app = resolveApp(appRef), let focused = preferredKeyboardFocusElement(for: app),
+    let bounds = axBounds(focused) {
+    let focusPoint = keyboardFocusPoint(for: focused, bounds: bounds)
+    if targetEntry.bounds.contains(focusPoint) { point = focusPoint }
   }
+  revealObservationPoint(entry: targetEntry, point: point, wiggle: wiggle)
+}
 
-  let targetEntry = entry ?? resolvedWindowInfo(appRef: appRef)
-  if let targetEntry {
-    revealObservationPoint(entry: targetEntry, point: windowCenter(targetEntry), wiggle: wiggle)
+func quartzDisplayFrames() -> [CGRect] {
+  let primaryHeight = CGDisplayBounds(CGMainDisplayID()).height
+  return NSScreen.screens.map { screen in
+    let frame = screen.frame
+    let origin = flippedScreenPoint(CGPoint(x: frame.minX, y: frame.maxY), primaryHeight: primaryHeight)
+    return CGRect(origin: origin, size: frame.size)
   }
 }
 
-func isLikelyStageManagerThumbnail(_ entry: WindowEntry) -> Bool {
-  entry.bounds.minX < 180 && entry.bounds.width <= 340 && entry.bounds.height <= 220
+func stageManagerDisplay(for thumbnail: CGRect, displays: [CGRect]) -> CGRect? {
+  guard !thumbnail.isEmpty, thumbnail.width <= 340, thumbnail.height <= 220 else { return nil }
+  let center = CGPoint(x: thumbnail.midX, y: thumbnail.midY)
+  if let display = displays.first(where: { $0.contains(center) }) {
+    return thumbnail.minX < display.minX + 180 ? display : nil
+  }
+  // Hidden strips have been observed up to one thumbnail-width left of the screen.
+  return displays.first {
+    center.y >= $0.minY && center.y < $0.maxY && thumbnail.minX >= $0.minX - 340 && thumbnail.maxX <= $0.minX
+  }
+}
+
+func stageButtonDistance(thumbnail: CGRect, button: CGRect, display: CGRect, displays: [CGRect]) -> CGFloat? {
+  guard stageManagerDisplay(for: button, displays: displays) == display else { return nil }
+  let overlapY = min(thumbnail.maxY, button.maxY) - max(thumbnail.minY, button.minY)
+  guard overlapY >= min(thumbnail.height, button.height) / 2 else { return nil }
+  // A visible thumbnail and action button should share the same part of the strip.
+  if thumbnail.midX >= display.minX && button.midX >= display.minX && !button.intersects(thumbnail) { return nil }
+  return hypot(thumbnail.midX - button.midX, thumbnail.midY - button.midY)
 }
 
 func windowManagerPID() -> pid_t? {
@@ -1266,7 +1272,7 @@ func collectStageManagerButtons(_ element: AXUIElement, into output: inout [AXUI
   }
 }
 
-func stageManagerButton(for entry: WindowEntry) -> AXUIElement? {
+func stageManagerButton(for entry: WindowEntry, display: CGRect, displays: [CGRect]) -> AXUIElement? {
   guard let pid = windowManagerPID() else {
     return nil
   }
@@ -1274,34 +1280,31 @@ func stageManagerButton(for entry: WindowEntry) -> AXUIElement? {
   let root = AXUIElementCreateApplication(pid)
   var buttons: [AXUIElement] = []
   collectStageManagerButtons(root, into: &buttons)
-  let targetMid = CGPoint(x: entry.bounds.midX, y: entry.bounds.midY)
-  return buttons.min { left, right in
-    let leftFrame = axFrame(left) ?? .zero
-    let rightFrame = axFrame(right) ?? .zero
-    let leftDistance = hypot(leftFrame.midX - targetMid.x, leftFrame.midY - targetMid.y)
-    let rightDistance = hypot(rightFrame.midX - targetMid.x, rightFrame.midY - targetMid.y)
-    return leftDistance < rightDistance
+  let matches = buttons.compactMap { button -> (element: AXUIElement, distance: CGFloat)? in
+    guard let frame = axFrame(button),
+      let distance = stageButtonDistance(thumbnail: entry.bounds, button: frame, display: display, displays: displays)
+    else { return nil }
+    return (button, distance)
   }
+  return matches.min { $0.distance < $1.distance }?.element
 }
 
-func addStageManagerThumbnailToCurrentStack(entry: WindowEntry, previousFrontmost: NSRunningApplication?) -> WindowEntry? {
-  guard let button = stageManagerButton(for: entry) else {
-    return nil
-  }
-
+func addStageManagerThumbnailToCurrentStack(entry: WindowEntry, display: CGRect, displays: [CGRect]) -> WindowEntry? {
+  guard let button = stageManagerButton(for: entry, display: display, displays: displays) else { return nil }
+  let previousFrontmost = frontmostPID().flatMap { NSRunningApplication(processIdentifier: $0) }
   let addError = AXUIElementPerformAction(button, "AXAddToStage" as CFString)
   usleep(appActivationDelayMicros)
 
   var refreshedEntry = refreshWindowEntries().first { $0.windowID == entry.windowID }
-  if addError == .success, let currentEntry = refreshedEntry, isLikelyStageManagerThumbnail(currentEntry) {
+  if addError == .success, let currentEntry = refreshedEntry, stageManagerDisplay(for: currentEntry.bounds, displays: displays) == display {
     _ = AXUIElementPerformAction(button, kAXPressAction as CFString)
     usleep(appActivationDelayMicros)
     refreshedEntry = refreshWindowEntries().first { $0.windowID == entry.windowID }
   }
 
-  if let previousFrontmost {
-    previousFrontmost.activate()
-    usleep(appActivationDelayMicros)
+  if let previousFrontmost, let current = frontmostPID(), current != previousFrontmost.processIdentifier,
+    current == entry.pid || current == windowManagerPID() {
+    _ = activateForInput(previousFrontmost)
   }
 
   return refreshedEntry
@@ -1312,9 +1315,9 @@ func prepareAppForStateCapture(app: NSRunningApplication?, entry: WindowEntry) -
     return entry
   }
 
-  let previousFrontmost = NSWorkspace.shared.frontmostApplication
-  if isLikelyStageManagerThumbnail(entry),
-    let stackedEntry = addStageManagerThumbnailToCurrentStack(entry: entry, previousFrontmost: previousFrontmost)
+  let displays = quartzDisplayFrames()
+  if let display = stageManagerDisplay(for: entry.bounds, displays: displays),
+    let stackedEntry = addStageManagerThumbnailToCurrentStack(entry: entry, display: display, displays: displays)
   {
     return stackedEntry
   }
@@ -2332,6 +2335,7 @@ func typeTextResult(params: [String: JSONValue]) -> ResultPayload {
   guard resolveApp(appRef) != nil || resolvedWindowInfo(appRef: appRef) != nil else {
     return makeErrorResult(toolName: "type_text", code: "app_not_found", message: "appNotFound(\"\(appRef)\")")
   }
+  var postedCharacters = 0
   let success = withActivatedApp(appRef: appRef, restorePreviousFocus: true) { targetApp in
     if let point = focusPoint(for: appRef) { revealInteractionPoint(point) }
 
@@ -2339,6 +2343,7 @@ func typeTextResult(params: [String: JSONValue]) -> ResultPayload {
       if !postKeyPair(to: targetApp.processIdentifier, keyCode: 0, text: String(character)) {
         return false
       }
+      postedCharacters += 1
       if index % 30 == 0 {
         OverlayCursorController.shared.extendVisibility()
       }
@@ -2349,7 +2354,7 @@ func typeTextResult(params: [String: JSONValue]) -> ResultPayload {
   }
 
   if !success {
-    return makeErrorResult(toolName: "type_text", code: "internal_error", message: "Unable to post native text events.")
+    return makeErrorResult(toolName: "type_text", code: "accessibility_error", message: "Could not focus the target or finish typing. Sent \(postedCharacters) characters; inspect the field before retrying.")
   }
 
   usleep(actionSettleDelayMicros)
@@ -2646,11 +2651,24 @@ func checkPermissionsResult() -> ResultPayload {
   )
 }
 
+// AX actions can cause the target to activate even when the helper never calls
+// activate(). Include the refreshed snapshot in the scope of this focus check.
+func focusBeforeRequest(_ request: Request) -> (previous: NSRunningApplication, target: pid_t)? {
+  guard case .string(let ref)? = request.params["app"] else { return nil }
+  if request.method == "perform_secondary_action", case .string(let action)? = request.params["action"],
+    axActionName(for: action) == kAXRaiseAction as String { return nil }
+  guard let pid = frontmostPID(), let previous = NSRunningApplication(processIdentifier: pid),
+    let target = resolveApp(ref)?.processIdentifier ?? resolvedWindowInfo(appRef: ref)?.pid,
+    pid != target else { return nil }
+  return (previous, target)
+}
+
 func handleRequestLine(_ line: String) {
   if line.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return }
 
   do {
     let request = try decoder.decode(Request.self, from: Data(line.utf8))
+    let focus = focusBeforeRequest(request)
     let result: ResultPayload
 
     switch request.method {
@@ -2683,6 +2701,9 @@ func handleRequestLine(_ line: String) {
       result = makeErrorResult(toolName: request.method, code: "unsupported_action", message: "Unsupported helper method: \(request.method)")
     }
 
+    if let focus, frontmostPID() == focus.target {
+      _ = activateForInput(focus.previous)
+    }
     writeResponse(Response(id: request.id, ok: true, result: result, error: nil))
   } catch {
     writeResponse(Response(id: "unknown", ok: false, result: nil, error: String(describing: error)))

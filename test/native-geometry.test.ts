@@ -32,6 +32,30 @@ for (label, screen, quartz, appKit) in layouts {
     precondition(screen.contains(overlayAnimationStart(from: offscreen, to: target, on: screen)), label)
   }
 }
+let big = WindowEntry(pid: 1, windowID: 2, ownerName: "App", title: "Background", bounds: primary)
+let smallBounds = BoundsPayload(x: 1600, y: -45, width: 400, height: 300)
+let small = WindowEntry(pid: 1, windowID: 1, ownerName: "App", title: "Focused",
+  bounds: CGRect(x: smallBounds.x, y: smallBounds.y, width: smallBounds.width, height: smallBounds.height))
+precondition(selectWindow([big, small], focusedBounds: smallBounds, focusedTitle: nil)?.windowID == small.windowID)
+precondition(selectWindow([big, small], focusedBounds: nil, focusedTitle: "Focused")?.windowID == small.windowID)
+precondition(selectWindow([big, small], focusedBounds: nil, focusedTitle: nil)?.windowID == big.windowID)
+let left = CGRect(x: -1680, y: -250, width: 1680, height: 1050)
+let displays = [primary, left]
+let interior = CGRect(x: -900, y: 300, width: 90, height: 100)
+precondition(stageManagerDisplay(for: interior, displays: displays) == nil)
+let thumbnail = CGRect(x: -1660, y: 250, width: 96, height: 90)
+precondition(stageManagerDisplay(for: thumbnail, displays: displays) == left)
+let nearby = thumbnail.insetBy(dx: -5, dy: -8)
+precondition(stageButtonDistance(thumbnail: thumbnail, button: nearby, display: left, displays: displays) != nil)
+for other in [nearby.offsetBy(dx: 1680, dy: 0), nearby.offsetBy(dx: 0, dy: 88), nearby.offsetBy(dx: 110, dy: 0), .zero] {
+  precondition(stageButtonDistance(thumbnail: thumbnail, button: other, display: left, displays: displays) == nil)
+}
+// The hidden-strip position recorded for Calculator on a single display.
+let hidden = CGRect(x: -305, y: 433, width: 33, height: 62)
+let visibleButton = CGRect(x: 12, y: 424, width: 90, height: 75)
+precondition(stageManagerDisplay(for: hidden, displays: [primary]) == primary)
+precondition(stageButtonDistance(thumbnail: hidden, button: visibleButton, display: primary, displays: [primary]) != nil)
+precondition(stageManagerDisplay(for: hidden, displays: displays) == nil)
 print("six display layouts passed")
 `;
   const result = spawnSync("xcrun", ["swift", "-"], { input: helper + "\n" + fixture, encoding: "utf8", timeout: 180_000 });

@@ -6,12 +6,16 @@ if CommandLine.arguments.contains("--screens") {
   print(NSScreen.screens.count)
   exit(0)
 }
-if CommandLine.arguments.count == 5, CommandLine.arguments[1] == "--pixel" {
+if CommandLine.arguments.count == 6, CommandLine.arguments[1] == "--pixel" {
   guard let data = try? Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[2])),
     let image = NSBitmapImageRep(data: data),
     let pixel = image.colorAt(x: Int(CommandLine.arguments[3])!, y: Int(CommandLine.arguments[4])!)?.usingColorSpace(.sRGB)
   else { exit(1) }
-  let matches = abs(pixel.redComponent - 0.1) < 0.1 && abs(pixel.greenComponent - 0.72) < 0.1 && abs(pixel.blueComponent - 0.64) < 0.1
+  // Display profiles and inactive windows change intensity. Verify two distinct hues.
+  let r = pixel.redComponent, g = pixel.greenComponent, b = pixel.blueComponent
+  let matches = CommandLine.arguments[5] == "teal"
+    ? (g - r > 0.22 && b - r > 0.15 && abs(g - b) < 0.2)
+    : (r - g > 0.22 && r - b > 0.22)
   if !matches { print(pixel) }
   exit(matches ? 0 : 1)
 }
@@ -25,6 +29,8 @@ final class ProbeView: NSView {
   override func draw(_ rect: NSRect) {
     probeColor.setFill()
     rect.fill()
+    NSColor(srgbRed: 0.85, green: 0.12, blue: 0.1, alpha: 1).setFill()
+    CGRect(x: bounds.midX + 20, y: bounds.minY, width: bounds.width / 2 - 20, height: bounds.height).fill()
   }
 }
 

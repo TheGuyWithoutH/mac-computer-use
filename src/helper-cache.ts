@@ -12,9 +12,10 @@ const targets = ["ComputerUseNativeHelper", "WindowCaptureHelper"] as const;
 // server also keeps using the matching capture helper during an upgrade.
 export async function prepareHelpers(sourceDir: string, cacheDir: string): Promise<string> {
   const digest = createHash("sha256").update(process.arch).update(os.release());
-  for (const name of targets) {
-    digest.update(name).update(await fs.readFile(path.join(sourceDir, name + ".swift")));
-  }
+  const sources = await Promise.all(targets.map(async name => ({
+    name, contents: await fs.readFile(path.join(sourceDir, name + ".swift")),
+  })));
+  for (const { name, contents } of sources) digest.update(name).update(contents);
   const buildDir = path.join(cacheDir, digest.digest("hex"));
   const executable = path.join(buildDir, targets[0]);
   try {
@@ -28,10 +29,13 @@ export async function prepareHelpers(sourceDir: string, cacheDir: string): Promi
   const staging = await fs.mkdtemp(path.join(cacheDir, "build-"));
   const moduleCache = path.join(cacheDir, "modules");
   try {
-    for (const name of targets) {
-      await execFileAsync("swiftc", [path.join(sourceDir, name + ".swift"), "-o", path.join(staging, name)], {
+    for (const { name, contents } of sources) {
+      const source = path.join(staging, name + ".swift");
+      await fs.writeFile(source, contents);
+      await execFileAsync("swiftc", [source, "-o", path.join(staging, name)], {
         env: { ...process.env, CLANG_MODULE_CACHE_PATH: moduleCache, SWIFT_MODULECACHE_PATH: moduleCache },
       });
+      await fs.unlink(source);
     }
     try {
       await fs.rename(staging, buildDir);

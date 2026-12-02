@@ -76,6 +76,12 @@ If you are running from a local checkout instead of a global install:
 }
 ```
 
+## Try it with Calculator
+
+Open Calculator and keep another app in front. Ask your MCP client to inspect Calculator, find a digit button in the returned Accessibility tree, and press that button once using its element ID. The next snapshot shows the display value and the window screenshot. This gives you an observable result and lets you see whether your original app kept focus. [How each tool handles focus](./BACKGROUND.md)
+
+Screenshots use one image pixel per logical window point, including on Retina displays. Coordinate clicks and drags use the top-left of that image as their origin. Element bounds in structured Accessibility results use global screen coordinates.
+
 ## What It Does
 
 The server implements the nine desktop tools observed in the original comparison:
