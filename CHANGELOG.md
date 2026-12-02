@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.0 (unreleased)
+
+- Native snapshots batch Accessibility metadata and request bounded child lists. Large tables can show their visible rows and report omitted elements. Pass `max_elements` to `get_app_state` for a smaller snapshot. Element IDs and indices use the same traversal as actions. [Tool reference](./docs/tools.md)
+- A reproducible macOS benchmark measures fresh and warm snapshots, validates the Accessibility tree and PNG, and records stalls in a 10,000-row AppKit table. [Benchmark protocol](./benchmarks/macos/README.md)
+
 ## 0.4.0 (2 December 2026)
 
 - Use `list_windows` to select a specific document, including when two windows have the same title. Attached sheets have their own references so a file-picker action stays tied to its document. [Tool reference](./docs/tools.md#selecting-a-window-or-sheet)
