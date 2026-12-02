@@ -3171,26 +3171,23 @@ func scopedActionName(_ requested: String, advertised: [String]) -> String? {
   return matches.count == 1 ? matches.first : nil
 }
 
-func selectionOutcome(_ status: AXError, verified: () -> Bool) throws -> AXError? {
-  switch status {
-  case .attributeUnsupported, .actionUnsupported, .notImplemented:
-    return nil
-  case .success:
-    guard verified() else {
-      throw WindowTargetError("accessibility_error", "The app accepted the selection but did not confirm the item as selected. Inspect the sheet before retrying.")
-    }
-    return .success
-  default:
-    return status
-  }
+enum WindowClickAttempt: Equatable {
+  case unavailableBeforeDispatch
+  case dispatched(AXError)
+  case selectionUnconfirmed
 }
 
-func selectSheetItem(_ item: AXUIElement, on owner: AXUIElement, attribute: String) throws -> AXError? {
+func selectionOutcome(_ status: AXError, verified: () -> Bool) -> WindowClickAttempt {
+  if status == .success && !verified() { return .selectionUnconfirmed }
+  return .dispatched(status)
+}
+
+func selectSheetItem(_ item: AXUIElement, on owner: AXUIElement, attribute: String) -> WindowClickAttempt? {
   guard axIsSettable(owner, attribute) else { return nil }
   let isFlag = attribute == kAXSelectedAttribute as String
   let value: CFTypeRef = isFlag ? kCFBooleanTrue : [item] as CFArray
   let status = AXUIElementSetAttributeValue(owner, attribute as CFString, value)
-  return try selectionOutcome(status) {
+  return selectionOutcome(status) {
     waitForAsyncResult(timeout: 0.35) {
       if isFlag { return axBool(owner, attribute) == true }
       return axElementArray(owner, attribute).contains { CFEqual($0, item) }
@@ -3198,8 +3195,8 @@ func selectSheetItem(_ item: AXUIElement, on owner: AXUIElement, attribute: Stri
   }
 }
 
-func mayUseSheetPointer(_ status: AXError, hasSheet: Bool, backgroundOnly: Bool) -> Bool {
-  hasSheet && !backgroundOnly && (status == .attributeUnsupported || status == .actionUnsupported || status == .notImplemented)
+func mayUseSheetPointer(_ attempt: WindowClickAttempt, hasSheet: Bool, backgroundOnly: Bool) -> Bool {
+  hasSheet && !backgroundOnly && attempt == .unavailableBeforeDispatch
 }
 
 func elementPID(_ element: AXUIElement) -> pid_t? {
@@ -3324,14 +3321,14 @@ func clickVisibleSheetElement(_ target: ExactWindowTarget, index: String, origin
   up.postToPid(receiver.pid)
 }
 
-func clickWindowElement(_ path: [AXUIElement], inSheet: Bool) throws -> AXError {
+func clickWindowElement(_ path: [AXUIElement], inSheet: Bool) throws -> WindowClickAttempt {
   guard let element = path.last else { throw WindowTargetError("invalid_element", "The selected element was not found.") }
   if inSheet {
     // A filename is commonly static text inside a cell inside a selectable row.
     // Only consider ancestors traversed from this particular sheet.
     let roles = path.map { axString($0, kAXRoleAttribute as String) }
     if let index = roles.lastIndex(of: kAXButtonRole as String), let action = primaryAXAction(for: path[index]) {
-      return AXUIElementPerformAction(path[index], action as CFString)
+      return .dispatched(AXUIElementPerformAction(path[index], action as CFString))
     }
     // Table cells may also claim to be selectable. Prefer the row that represents the file.
     var isListItem = false
@@ -3341,30 +3338,111 @@ func clickWindowElement(_ path: [AXUIElement], inSheet: Bool) throws -> AXError 
       }) else { continue }
       isListItem = true
       let item = path[index]
-      if let status = try selectSheetItem(item, on: item, attribute: kAXSelectedAttribute as String) { return status }
+      if let attempt = selectSheetItem(item, on: item, attribute: kAXSelectedAttribute as String) { return attempt }
       if role == kAXRowRole as String, let container = roles[..<index].lastIndex(where: { $0 == kAXTableRole as String || $0 == kAXOutlineRole as String }),
-        let status = try selectSheetItem(item, on: path[container], attribute: kAXSelectedRowsAttribute as String) { return status }
-      if index > 0, let status = try selectSheetItem(item, on: path[index - 1], attribute: kAXSelectedChildrenAttribute as String) { return status }
+        let attempt = selectSheetItem(item, on: path[container], attribute: kAXSelectedRowsAttribute as String) { return attempt }
+      if index > 0, let attempt = selectSheetItem(item, on: path[index - 1], attribute: kAXSelectedChildrenAttribute as String) { return attempt }
     }
     if isListItem {
-      return .actionUnsupported
+      return .unavailableBeforeDispatch
     }
   }
   guard let action = primaryAXAction(for: element) else {
-    return .actionUnsupported
+    return .unavailableBeforeDispatch
   }
-  return AXUIElementPerformAction(element, action as CFString)
+  return .dispatched(AXUIElementPerformAction(element, action as CFString))
 }
 
-func windowActionFailure(_ status: AXError, backgroundOnly: Bool) -> WindowTargetError? {
+func windowActionFailure(_ status: AXError) -> WindowTargetError? {
   if status == .success { return nil }
-  if status == .cannotComplete {
-    return WindowTargetError("accessibility_error",
-      "The app did not acknowledge the action (Accessibility error \(status.rawValue)). It may already have taken effect. Inspect the same window_id with get_app_state before deciding whether another action is needed.")
+  // An AppKit Open panel can deliver the selected file to its document even
+  // when its advertised AXOpen returns attributeUnsupported.
+  return WindowTargetError("accessibility_error",
+    "The app did not acknowledge the dispatched operation (Accessibility error \(status.rawValue)). It may already have taken effect. Inspect the original document using get_app_state with its window_id and check any application receipt before acting again.")
+}
+
+struct SheetScrollPlan {
+  let area: AXUIElement
+  let bar: AXUIElement
+  let before: Double
+  let next: Double
+}
+
+// In an AppKit column browser each column can be narrower than the viewport.
+// Together their frames describe the horizontal extent of the scroll document.
+func sheetScrollPosition(area: BoundsPayload, sheet: BoundsPayload, contents: [BoundsPayload],
+                         before: Double, range: ClosedRange<Double>, axis: ScrollDirection, pages: Int) -> Double? {
+  func span(_ bounds: BoundsPayload) -> ClosedRange<Double>? {
+    let origin = axis.vertical ? bounds.y : bounds.x
+    let extent = axis.extent(bounds)
+    guard origin.isFinite, extent > 0, (origin + extent).isFinite else { return nil }
+    return origin...(origin + extent)
   }
-  let unsupported = status == .attributeUnsupported || status == .actionUnsupported || status == .notImplemented
-  return WindowTargetError(unsupported ? (backgroundOnly ? "requires_foreground" : "unsupported_action") : "accessibility_error",
-    "The addressed operation returned Accessibility error \(status.rawValue). Inspect the window before retrying.")
+  guard let frame = span(area), let clip = span(sheet) else { return nil }
+  let viewport = min(frame.upperBound, clip.upperBound) - max(frame.lowerBound, clip.lowerBound)
+  let spans = contents.compactMap(span)
+  guard let start = spans.map(\.lowerBound).min(), let end = spans.map(\.upperBound).max() else { return nil }
+  return nextScrollValue(current: before, range: range, viewport: viewport, document: end - start, direction: axis, pages: pages)
+}
+
+func sheetScrollPlan(path: [AXUIElement], sheet: AXUIElement, axis: ScrollDirection, pages: Int) throws -> SheetScrollPlan {
+  guard let sheetBounds = axBounds(sheet) else { throw WindowTargetError("unsupported_action", "The sheet has no readable bounds.") }
+  var boundary: SheetScrollPlan?
+  for area in path.reversed() where isScrollableRole(axString(area, kAXRoleAttribute as String)) {
+    guard let bar = scrollBar(for: area, direction: axis), axString(bar, kAXRoleAttribute as String) == kAXScrollBarRole as String,
+      axIsSettable(bar, kAXValueAttribute as String), axBool(bar, kAXEnabledAttribute as String) != false,
+      let before = axNumber(bar, kAXValueAttribute as String), let frame = axBounds(area) else { continue }
+    let orientation = axis.vertical ? kAXVerticalOrientationValue as String : kAXHorizontalOrientationValue as String
+    if let actual = axString(bar, kAXOrientationAttribute as String), actual != orientation { continue }
+    let minimum = axNumber(bar, kAXMinValueAttribute as String) ?? 0
+    let maximum = axNumber(bar, kAXMaxValueAttribute as String) ?? 1
+    guard maximum > minimum, (minimum...maximum).contains(before) else { continue }
+    if before == (axis.increases ? maximum : minimum) {
+      if boundary == nil { boundary = SheetScrollPlan(area: area, bar: bar, before: before, next: before) }
+      continue
+    }
+    let declared = axElementArray(area, kAXContentsAttribute as String)
+    let children = axChildren(area)
+    // Bound geometry reads for providers that put every file directly under the scroll area.
+    var measured = Set<AXUIElement>()
+    var contents: [BoundsPayload] = []
+    for nodes in [declared, children] {
+      for node in nodes.prefix(32) + nodes.suffix(32) where measured.insert(node).inserted && !CFEqual(node, bar) {
+        if let bounds = axBounds(node) { contents.append(bounds) }
+      }
+    }
+    if let next = sheetScrollPosition(area: frame, sheet: sheetBounds, contents: contents,
+      before: before, range: minimum...maximum, axis: axis, pages: pages), next != before {
+      return SheetScrollPlan(area: area, bar: bar, before: before, next: next)
+    }
+  }
+  if let boundary { return boundary }
+  throw WindowTargetError("unsupported_action", "No ancestor in this sheet exposes a writable scrollbar and measurable content in the requested direction.")
+}
+
+func checkedSheetScrollPlan(_ target: ExactWindowTarget, path: [AXUIElement], params: [String: JSONValue]) throws -> SheetScrollPlan {
+  guard let sheet = target.sheet else { throw WindowTargetError("unsupported_action", "Window-scoped scrolling requires an attached sheet_ref.") }
+  guard case .string(let direction)? = params["direction"], let axis = ScrollDirection(rawValue: direction.lowercased()) else {
+    throw WindowTargetError("unsupported_action", "Provide a scroll direction of up, down, left, or right.")
+  }
+  var pages = 1
+  if let input = params["pages"] {
+    guard case .number(let number) = input, let count = Int(exactly: number), count > 0 else {
+      throw WindowTargetError("unsupported_action", "pages must be a positive integer.")
+    }
+    pages = count
+  }
+  let plan = try sheetScrollPlan(path: path, sheet: sheet.element, axis: axis, pages: pages)
+  let fresh = try target.refreshed()
+  guard let liveSheet = fresh.sheet, let root = path.first, CFEqual(liveSheet.element, root),
+    zip(path, path.dropFirst()).allSatisfy({ parent, child in
+      axParent(child).map { CFEqual($0, parent) } == true || axChildren(parent).contains { CFEqual($0, child) }
+    }), let liveBar = scrollBar(for: plan.area, direction: axis), CFEqual(liveBar, plan.bar),
+    axWithin(liveBar, plan.area) || axChildren(plan.area).contains(where: { CFEqual($0, liveBar) }),
+    axIsSettable(liveBar, kAXValueAttribute as String), axNumber(liveBar, kAXValueAttribute as String) == plan.before else {
+    throw WindowTargetError("invalid_element", "The sheet’s item, scrollbar, or scroll position changed before scrolling.")
+  }
+  return plan
 }
 
 func applyWindowAction(_ request: Request, target: ExactWindowTarget, backgroundOnly: Bool) throws -> ResultPayload {
@@ -3393,22 +3471,34 @@ func applyWindowAction(_ request: Request, target: ExactWindowTarget, background
   var restore = true
   var attempted = false
   var usedSheetPointer = false
+  var scrollPlan: SheetScrollPlan?
   defer {
     if attempted, restore, let previous, previous.processIdentifier != target.app.processIdentifier,
       frontmostPID() == target.app.processIdentifier { _ = activateForInput(previous) }
   }
   let status: AXError
   switch tool {
+  case "scroll":
+    let plan = try checkedSheetScrollPlan(fresh, path: path, params: request.params)
+    scrollPlan = plan
+    status = plan.before == plan.next ? .success : AXUIElementSetAttributeValue(plan.bar, kAXValueAttribute as CFString, NSNumber(value: plan.next))
   case "click":
     if case .number(let count)? = request.params["click_count"], count != 1 { throw WindowTargetError("unsupported_action", "Window-scoped clicks support a single left click.") }
     if case .string(let button)? = request.params["mouse_button"], button != "left" { throw WindowTargetError("unsupported_action", "Window-scoped clicks support a single left click.") }
     let direct = try clickWindowElement(path, inSheet: target.sheet != nil)
-    if mayUseSheetPointer(direct, hasSheet: target.sheet != nil, backgroundOnly: backgroundOnly) {
+    switch direct {
+    case .dispatched(let result):
+      status = result
+    case .selectionUnconfirmed:
+      attempted = true
+      throw WindowTargetError("accessibility_error", "The app accepted the selection but did not confirm the item as selected. Inspect the original sheet and document before acting again.")
+    case .unavailableBeforeDispatch:
+      guard mayUseSheetPointer(direct, hasSheet: target.sheet != nil, backgroundOnly: backgroundOnly) else {
+        throw WindowTargetError("unsupported_action", "The element has no available window-scoped Accessibility click.")
+      }
       try clickVisibleSheetElement(fresh, index: index, original: element)
       usedSheetPointer = true
       status = .success
-    } else {
-      status = direct
     }
   case "set_value":
     guard case .string(let value)? = request.params["value"], axIsSettable(element, kAXValueAttribute as String) else {
@@ -3430,11 +3520,22 @@ func applyWindowAction(_ request: Request, target: ExactWindowTarget, background
     status = AXUIElementPerformAction(element, action as CFString)
   default: throw WindowTargetError("unsupported_action", "This operation cannot verify a window-specific recipient.")
   }
-  attempted = true
-  if let failure = windowActionFailure(status, backgroundOnly: backgroundOnly) { throw failure }
+  attempted = scrollPlan.map { $0.before != $0.next } ?? true
+  if let failure = windowActionFailure(status) { throw failure }
+  var scrollData: [String: JSONValue] = [:]
+  if let plan = scrollPlan {
+    if plan.next != plan.before && !waitForAsyncResult(timeout: 0.5, pollInterval: 0.025, isFinished: {
+      guard let after = axNumber(plan.bar, kAXValueAttribute as String) else { return false }
+      return plan.next > plan.before ? after > plan.before : after < plan.before
+    }) {
+      throw WindowTargetError("accessibility_error", "The sheet’s scrollbar accepted the write but did not confirm movement. Inspect the same sheet before acting again.")
+    }
+    scrollData = ["scrollMethod": .string("accessibility_value"), "scrollMovement": .string(plan.before == plan.next ? "at_boundary" : "verified")]
+  }
   RunLoop.current.run(until: Date(timeIntervalSinceNow: Double(actionSettleDelayMicros) / 1_000_000))
   do {
     var result = try target.refreshed().snapshot()
+    if !scrollData.isEmpty { result.data = scrollData }
     if usedSheetPointer { result.data = ["clickDelivery": .string("sheet_window_pointer")] }
     result.toolName = tool
     return result
@@ -3442,8 +3543,8 @@ func applyWindowAction(_ request: Request, target: ExactWindowTarget, background
     // Closing a panel/window can be the requested effect. Never retry an applied action.
     return ResultPayload(ok: true, toolName: tool, app: AppPayload(name: target.app.localizedName, bundleId: target.app.bundleIdentifier,
       pid: Int(target.app.processIdentifier)), snapshot: nil, artifacts: nil,
-      data: ["windowId": .number(Double(target.entry.windowID)), "sheetClosed": .bool(error.code == "stale_sheet"),
-        "windowUnavailable": .bool(error.code == "window_not_found")], warnings: [error.message],
+      data: scrollData.merging(["windowId": .number(Double(target.entry.windowID)), "sheetClosed": .bool(error.code == "stale_sheet"),
+        "windowUnavailable": .bool(error.code == "window_not_found")]) { _, value in value }, warnings: [error.message],
       meta: MetaPayload(observedShape: "text", rawText: "The Accessibility action was applied. Refresh the selected window."), error: nil)
   }
 }
@@ -3473,7 +3574,7 @@ func windowRequestResult(_ request: Request) -> ResultPayload? {
     let target = try ExactWindowTarget(app: exactApp(ref), windowID: id, sheetRef: sheetRef)
     switch request.method {
     case "get_app_state": return target.snapshot()
-    case "click", "perform_secondary_action", "set_value": return try applyWindowAction(request, target: target, backgroundOnly: backgroundOnly)
+    case "click", "perform_secondary_action", "set_value", "scroll": return try applyWindowAction(request, target: target, backgroundOnly: backgroundOnly)
     default: throw WindowTargetError("unsupported_action", "This operation cannot verify a window-specific recipient.")
     }
   } catch let error as WindowTargetError {

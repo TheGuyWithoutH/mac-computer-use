@@ -28,40 +28,48 @@ precondition(hitSurface([sheetRow, cgRow(12, 42, panelBounds)]) == nil)
 precondition(hitSurface([cgRow(22, 41, panelBounds)]) == nil)
 precondition(hitSurface([cgRow(12, 28, panelBounds)]) == nil)
 precondition(hitSurface([sheetRow], at: .zero) == nil)
-for unsupported in [AXError.attributeUnsupported, .actionUnsupported, .notImplemented] {
-  precondition(mayUseSheetPointer(unsupported, hasSheet: true, backgroundOnly: false))
-  precondition(!mayUseSheetPointer(unsupported, hasSheet: false, backgroundOnly: false))
-  precondition(!mayUseSheetPointer(unsupported, hasSheet: true, backgroundOnly: true))
+// On macOS 26 the last column of an actual open panel placed beta.txt at x=2334,
+// while each individual column was narrower than the visible sheet viewport.
+let scroller = BoundsPayload(x: 324, y: 257, width: 700, height: 300)
+let sheetFrame = BoundsPayload(x: 144, y: 182, width: 880, height: 448)
+let browserColumns = (0..<10).map { BoundsPayload(x: 324 + Double($0 * 230), y: 257, width: 230, height: 300) }
+func position(_ axis: ScrollDirection, _ before: Double, pages: Int = 1, contents: [BoundsPayload] = browserColumns) -> Double? {
+  sheetScrollPosition(area: scroller, sheet: sheetFrame, contents: contents, before: before, range: 0...1, axis: axis, pages: pages)
 }
-for uncertain in [AXError.success, .failure, .cannotComplete, .invalidUIElement, .illegalArgument] {
-  precondition(!mayUseSheetPointer(uncertain, hasSheet: true, backgroundOnly: false))
+precondition(position(.right, 0) == 700.0 / 1600)
+precondition(position(.right, 0, pages: 3) == 1)
+precondition(position(.left, 1) == 1 - 700.0 / 1600)
+precondition(position(.up, 0.5) == nil) // A horizontal column layout supplies no vertical range.
+precondition(position(.down, 0.5, contents: [BoundsPayload(x: 324, y: 257, width: 230, height: 1500)]) == 0.75)
+precondition(position(.right, 0, contents: []) == nil)
+precondition(position(.right, 0, pages: 0) == nil)
+precondition(position(.right, 0, contents: [BoundsPayload(x: .nan, y: 0, width: 230, height: 300)]) == nil)
+precondition(sheetScrollPosition(area: browserColumns.last!, sheet: sheetFrame, contents: browserColumns,
+  before: 0, range: 0...1, axis: .right, pages: 1) == nil)
+precondition(mayUseSheetPointer(.unavailableBeforeDispatch, hasSheet: true, backgroundOnly: false))
+precondition(!mayUseSheetPointer(.unavailableBeforeDispatch, hasSheet: false, backgroundOnly: false))
+precondition(!mayUseSheetPointer(.unavailableBeforeDispatch, hasSheet: true, backgroundOnly: true))
+precondition(!mayUseSheetPointer(.dispatched(.success), hasSheet: true, backgroundOnly: false))
+precondition(!mayUseSheetPointer(.selectionUnconfirmed, hasSheet: true, backgroundOnly: false))
+// The hosted panel delivered the requested beta.txt despite replying -25205 to AXOpen.
+for status in [AXError.attributeUnsupported, .cannotComplete, .actionUnsupported, .notImplemented, .failure, .invalidUIElement, .illegalArgument] {
+  precondition(!mayUseSheetPointer(.dispatched(status), hasSheet: true, backgroundOnly: false))
+  let failure = windowActionFailure(status)!
+  let reply = makeErrorResult(toolName: "perform_secondary_action", code: failure.code, message: failure.message)
+  precondition(!reply.ok && reply.error?.code == "accessibility_error" && reply.error?.retryable == false)
+  precondition(failure.message.contains("Accessibility error \(status.rawValue)") && failure.message.contains("get_app_state") && failure.message.contains("receipt"))
+  let write = selectionOutcome(status) { fatalError("Never treat a failed setter as an acknowledged write") }
+  precondition(write == .dispatched(status) && !mayUseSheetPointer(write, hasSheet: true, backgroundOnly: false))
 }
-
-let unacknowledged = windowActionFailure(.cannotComplete, backgroundOnly: false)!
-let uncertain = makeErrorResult(toolName: "click", code: unacknowledged.code, message: unacknowledged.message)
-precondition(!uncertain.ok && uncertain.error?.code == "accessibility_error" && uncertain.error?.retryable == false)
-precondition(unacknowledged.message.contains("-25204") && unacknowledged.message.contains("get_app_state"))
-precondition(windowActionFailure(.success, backgroundOnly: false) == nil)
+precondition(windowActionFailure(.success) == nil)
 let fileActions = ["AXOpen", "AXConfirm", "AXShowMenu"]
 precondition(scopedActionName("Open", advertised: fileActions) == "AXOpen")
 precondition(scopedActionName("AXOpen", advertised: fileActions) == "AXOpen")
 precondition(scopedActionName("Press", advertised: ["AXPress"]) == "AXPress")
 precondition(scopedActionName("Open", advertised: ["AXOpen", "AXOPEN"]) == nil)
 precondition(scopedActionName("Delete", advertised: fileActions) == nil)
-for status in [AXError.attributeUnsupported, .actionUnsupported, .notImplemented] {
-  let outcome = try selectionOutcome(status) { fatalError("Unsupported setters need no readback") }
-  precondition(outcome == nil)
-}
-for status in [AXError.cannotComplete, .failure, .invalidUIElement, .illegalArgument] {
-  let outcome = try selectionOutcome(status) { fatalError("An uncertain result must not replay selection") }
-  precondition(outcome == status)
-}
-let success = try selectionOutcome(.success) { true }
-precondition(success == .success)
-do {
-  _ = try selectionOutcome(.success) { false }
-  fatalError("Unverified selection reported success")
-} catch let error as WindowTargetError { precondition(error.code == "accessibility_error") }
+precondition(selectionOutcome(.success) { true } == .dispatched(.success))
+precondition(selectionOutcome(.success) { false } == .selectionUnconfirmed)
 
 // The hosted NSOpenPanel exposed two direct confirmation buttons after an AXSplitGroup.
 func sheetChildOrder(parent: String, childRoles: [String]) -> [Int] {
@@ -150,6 +158,7 @@ for id in [JSONValue.bool(true), .number(0), .number(-1), .number(3.5), .number(
 precondition(scoped("get_app_state", ["app": .string("fixture"), "sheet_ref": .string("old")]) == "window_not_found")
 precondition(scoped("click", ["app": .string("fixture"), "window_id": .number(12), "sheet_ref": .null]) == "stale_sheet")
 precondition(scoped("click", ["window_id": .number(12), "background_only": .bool(true)]) == "requires_foreground")
+precondition(scoped("scroll", ["window_id": .number(12), "sheet_ref": .string("old"), "background_only": .bool(true)]) == "requires_foreground")
 precondition(scoped("get_app_state", ["app": .string("fixture")]) == nil)
 print("passed")
 exit(0)

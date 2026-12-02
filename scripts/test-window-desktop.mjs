@@ -22,6 +22,25 @@ function openButton(elements) {
     typeof v === "string" && /^(Open fixture file|Open)$/i.test(v.trim())));
 }
 
+function elementRef(elements, element) {
+  return element.id && !/^\d+$/.test(element.id) && elements.filter(e => e.id === element.id).length === 1
+    ? element.id : element.index;
+}
+
+function filePosition(snapshot, name) {
+  const file = fileControl(snapshot.elements, name);
+  const frame = snapshot.elements.find(e => e.role === "AXSheet")?.bounds;
+  if (!file || !frame) return;
+  const bounds = file.bounds;
+  assert.ok(bounds?.width > 0 && bounds?.height > 0 && frame.width > 0 && frame.height > 0, "Invalid file or sheet bounds");
+  const point = [bounds.x + bounds.width / 2, bounds.y + bounds.height / 2];
+  // Use the same midpoint as the window-targeted click. Keep it one point inside the frame.
+  const gaps = { right: point[0] - (frame.x + frame.width - 1), left: frame.x + 1 - point[0],
+    down: point[1] - (frame.y + frame.height - 1), up: frame.y + 1 - point[1] };
+  const direction = Object.keys(gaps).find(axis => gaps[axis] > 0);
+  return { file, frame, point, gaps, direction };
+}
+
 export async function testWindowDesktop({ root, tmp, baseId, launch, until, status, run }) {
   const app = baseId + "-windows", binary = "window-panel", probe = path.join(tmp, binary);
   const inputs = path.join(tmp, "picker-inputs");
@@ -48,13 +67,14 @@ export async function testWindowDesktop({ root, tmp, baseId, launch, until, stat
     assert.equal(response.isError, true, name + " did not refuse " + code);
     assert.equal(response.structuredContent?.error?.code, code, JSON.stringify(response.structuredContent?.error));
   }
-  // Only use for actions whose exact effect the fixture independently verifies. Never replay a timed-out action.
-  function receiptStatus(response, action) {
+  // Only use for actions whose exact effect the fixture independently verifies.
+  function receiptStatus(response, action, unacknowledged = [-25204]) {
     const result = response.structuredContent;
     if (result?.ok && !response.isError) return "acknowledged";
     const error = result?.error;
+    const status = Number(/Accessibility error (-\d+)\b/i.exec(error?.message)?.[1]);
     if (response.isError && result?.ok === false && error?.code === "accessibility_error" &&
-        error.retryable === false && /Accessibility error -25204\b/.test(error.message)) return "unacknowledged (AX -25204)";
+        error.retryable === false && unacknowledged.includes(status)) return "unacknowledged (AX " + status + ")";
     assert.fail(action + " " + JSON.stringify(error ?? response.content[0]?.text));
   }
   function checkedSnapshot(result, args) {
@@ -105,7 +125,31 @@ export async function testWindowDesktop({ root, tmp, baseId, launch, until, stat
     child.stdin.write(command + "\n");
     return until(oracle, s => s.commands === prev + 1, command + " was not acknowledged");
   }
-  async function clickFile(sheet, file, name) {
+  async function revealFile(sheet, snapshot, name) {
+    let pos = filePosition(snapshot, name);
+    assert.ok(pos, "Cannot locate " + name + " and its AXSheet frame");
+    for (let page = 1; pos.direction; page++) {
+      assert.ok(page <= 10, "File remained outside its sheet after ten single-page scrolls");
+      const direction = pos.direction;
+      const index = elementRef(snapshot.elements, pos.file);
+      const receipt = await call("scroll", { ...sheet, element_index: index, direction, pages: 1 });
+      const result = receipt.structuredContent;
+      const evidence = { name, page, direction, element: index, point: pos.point, frame: pos.frame,
+        movement: result?.data?.scrollMovement, error: result?.error };
+      console.log("Picker scroll:", JSON.stringify(evidence));
+      assert.ok(result?.ok && !receipt.isError, "Scoped file scroll failed: " + JSON.stringify(evidence));
+      const before = pos.gaps[direction];
+      snapshot = await observeUntil(sheet, s => {
+        const next = filePosition(s, name);
+        if (!next || (next.gaps[direction] > 0 && next.gaps[direction] >= before - 0.5)) return false;
+        pos = next;
+        return true;
+      }, "File did not move toward the sheet after scoped scroll: " + JSON.stringify(evidence));
+      console.log("Picker after scroll:", JSON.stringify({ name, page, point: pos.point, frame: pos.frame }));
+    }
+    return { snapshot, file: pos.file, ref: elementRef(snapshot.elements, pos.file) };
+  }
+  async function clickFile(sheet, file, ref, name) {
     assert.ok(file.bounds?.width > 0 && file.bounds?.height > 0, "Filename has no bounds");
     const { x, y, width, height } = file.bounds;
     const point = [x + width / 2, y + height / 2];
@@ -119,7 +163,7 @@ export async function testWindowDesktop({ root, tmp, baseId, launch, until, stat
       assert.ok(Math.hypot(point[0] - witness.origin[0], point[1] - witness.origin[1]) > 1,
         "System pointer was already at the filename");
       console.log(name + " hit test:", JSON.stringify({ ...geometry, attachedSheetID: before.documents.B.attachedSheetID }));
-      return await call("click", { ...sheet, element_index: file.index });
+      return await call("click", { ...sheet, element_index: ref });
     } finally {
       const after = (await setup("finish pointer witness")).pointerWitness;
       console.log(name + " physical pointer:", JSON.stringify(after));
@@ -183,30 +227,35 @@ export async function testWindowDesktop({ root, tmp, baseId, launch, until, stat
     const picker = await observeUntil(sheet, s => Boolean(fileControl(s.elements)) && Boolean(openButton(s.elements)),
       "Picker did not expose beta.txt and its actual confirmation button through MCP");
     assert.ok(!picker.elements.some(e => e.id === "sharedButton" || e.id === "sharedText"), "Sheet tree exposed underlying document controls");
-    const beta = fileControl(picker.elements);
+    const beta = await revealFile(sheet, picker, "beta");
+    const attachedID = (await oracle()).documents.B.attachedSheetID;
+    assert.ok(attachedID > 0);
+    assert.equal(openButton(beta.snapshot.elements).enabled, false, "Picker already allowed confirmation before choosing a file");
     let opened;
-    if (beta.actions?.includes("AXOpen")) {
-      const response = await call("perform_secondary_action", { ...sheet, element_index: beta.index, action: "AXOpen" });
-      if (response.structuredContent?.error?.code !== "unsupported_action") opened = "AXOpen " + receiptStatus(response, "beta AXOpen");
-    }
-    // Some AppKit versions advertise AXOpen but explicitly reject it. A normal
-    // client can re-read the same sheet and select the file, then press Open.
-    if (!opened) {
-      const current = (await observe(sheet)).snapshot;
-      const file = fileControl(current.elements);
-      assert.ok(file, "The file disappeared before selection");
-      const response = await clickFile(sheet, file, "beta");
+    if (beta.file.actions?.includes("AXOpen")) {
+      const response = await call("perform_secondary_action", { ...sheet, element_index: beta.ref, action: "AXOpen" });
+      // AppKit can dismiss an NSOpenPanel and deliver its URL despite returning -25205 from AXOpen.
+      opened = "AXOpen " + receiptStatus(response, "beta AXOpen", [-25204, -25205]);
+    } else {
+      const response = await clickFile(sheet, beta.file, beta.ref, "beta");
       opened = "file selection " + receiptStatus(response, "Select beta");
     }
     let confirmation;
     const deadline = Date.now() + 8000;
-    while (Date.now() < deadline && (await oracle()).documents.B.completions === 0) {
+    while (Date.now() < deadline) {
+      const doc = (await oracle()).documents.B;
+      if (doc.completions || !doc.panelRequested || !doc.sheetCount) break;
+      assert.equal(doc.attachedSheetID, attachedID, "B's picker changed while checking the file action");
       const response = await call("get_app_state", sheet);
       if (response.structuredContent?.error?.code === "stale_sheet") break;
-      assert.ok(response.structuredContent?.ok, JSON.stringify(response.structuredContent?.error));
-      const button = openButton(response.structuredContent.snapshot.elements);
+      if (response.structuredContent?.error?.code === "ambiguous_window") { await wait(150); continue; }
+      assert.ok(response.structuredContent?.ok && !response.isError, JSON.stringify(response.structuredContent?.error));
+      const elements = checkedSnapshot(response.structuredContent, sheet).snapshot.elements;
+      const button = openButton(elements);
       if (button?.enabled === true) {
-        confirmation = receiptStatus(await call("click", { ...sheet, element_index: button.index }), "Confirm beta");
+        const live = (await oracle()).documents.B;
+        if (live.completions || !live.panelRequested || live.attachedSheetID !== attachedID) break;
+        confirmation = receiptStatus(await call("click", { ...sheet, element_index: elementRef(elements, button) }), "Confirm beta");
         break;
       }
       await wait(150);
@@ -219,25 +268,57 @@ export async function testWindowDesktop({ root, tmp, baseId, launch, until, stat
     assert.notEqual(nextSheet.sheet_ref, sheet.sheet_ref);
     await refused("click", { ...sheet, element_index: openButton(picker.elements).index }, "stale_sheet");
     const cancel = s => s.elements.find(e => e.role === "AXButton" && [e.title, e.description].includes("Cancel"));
-    const secondPicker = await observeUntil(nextSheet, s => Boolean(fileControl(s.elements, "alpha")) && Boolean(cancel(s)),
-      "Reopened picker did not expose alpha.txt and Cancel");
-    const alpha = fileControl(secondPicker.elements, "alpha");
-    const single = await clickFile(nextSheet, alpha, "alpha");
-    if (single.structuredContent?.ok && !single.isError) {
-      const selected = await observeUntil(nextSheet, s => openButton(s.elements)?.enabled === true, "Single click did not enable Open");
-      assert.equal((await oracle()).documents.B.completions, 1, "Single click opened the file before confirmation");
-      await ok("click", { ...nextSheet, element_index: openButton(selected.elements).index });
-      await assertOpened("alpha", 2);
-      console.log("Single click selected alpha.txt and confirmation returned its exact URL and bytes.");
+    const pickerControls = s => Boolean(openButton(s.elements)) && Boolean(cancel(s));
+    const secondPicker = await observeUntil(nextSheet, s => Boolean(fileControl(s.elements, "alpha")) && pickerControls(s),
+      "Reopened picker did not expose alpha.txt, Open and Cancel");
+    const alpha = await revealFile(nextSheet, secondPicker, "alpha");
+    assert.equal(openButton(alpha.snapshot.elements).enabled, false, "Second picker already had a selection");
+    const alphaSheetID = (await oracle()).documents.B.attachedSheetID;
+    assert.ok(alphaSheetID > 0);
+    const single = await clickFile(nextSheet, alpha.file, alpha.ref, "alpha");
+    const error = single.structuredContent?.error;
+    const refusedBeforeDispatch = single.isError && single.structuredContent?.ok === false &&
+      error?.code === "unsupported_action" && error.retryable === false;
+    let receipt;
+    if (refusedBeforeDispatch) {
+      receipt = "refused before dispatch";
+    } else if (single.isError && single.structuredContent?.ok === false && error?.code === "accessibility_error" &&
+        error.retryable === false && error.message.startsWith("The app accepted the selection but did not confirm the item as selected.")) {
+      receipt = "accepted with unconfirmed selection";
     } else {
-      assert.equal(single.structuredContent?.error?.code, "unsupported_action", JSON.stringify(single.structuredContent?.error));
-      const unchanged = (await oracle()).documents.B;
-      assert.equal(unchanged.completions, 1, "Unsupported selection completed the panel");
-      assert.equal(unchanged.panelRequested, true);
-      const current = await observe(nextSheet);
-      await ok("click", { ...nextSheet, element_index: cancel(current.snapshot).index });
-      await until(oracle, s => s.documents.B.completions === 2 && s.documents.B.result.response === "cancel", "Second picker did not cancel");
-      console.log("Single-click selection returned unsupported_action. The panel remained open and delivered Cancel.");
+      receipt = receiptStatus(single, "Select alpha", [-25204, -25205, -25206, -25208]);
+    }
+    let current = await observeUntil(nextSheet, pickerControls, "Alpha click dismissed or replaced the original sheet");
+    if (receipt === "acknowledged") {
+      current = await observeUntil(nextSheet, s => openButton(s.elements)?.enabled === true, "Acknowledged click did not enable Open");
+    } else if (!refusedBeforeDispatch && openButton(current.elements).enabled === false) {
+      // Give an unacknowledged AppKit setter another turn, then inspect the original sheet again without replaying it.
+      await wait(300);
+      current = await observeUntil(nextSheet, pickerControls, "Could not verify the original sheet after uncertain selection");
+    }
+    const live = (await oracle()).documents.B;
+    assert.equal(live.completions, 1, "Single click completed alpha's picker before confirmation");
+    assert.equal(live.panelRequested, true);
+    assert.equal(live.attachedSheetID, alphaSheetID, "B's original alpha picker was replaced");
+    const confirmAlpha = openButton(current.elements);
+    if (confirmAlpha.enabled === true) {
+      assert.equal(refusedBeforeDispatch, false, "Open became enabled following a pre-dispatch refusal");
+      const confirm = receiptStatus(await call("click", { ...nextSheet, element_index: elementRef(current.elements, confirmAlpha) }), "Confirm alpha");
+      await assertOpened("alpha", 2);
+      console.log("Alpha single click " + receipt + ". Confirmation " + confirm + " returned alpha.txt's exact URL and bytes.");
+    } else {
+      assert.equal(confirmAlpha.enabled, false, "Open has unknown availability after the alpha click");
+      assert.notEqual(receipt, "acknowledged", "Acknowledged click left Open disabled");
+      const cancelAlpha = cancel(current);
+      assert.equal(cancelAlpha.enabled, true, "Cancel is unavailable on the verified original sheet");
+      const cancelled = receiptStatus(await call("click", { ...nextSheet, element_index: elementRef(current.elements, cancelAlpha) }), "Cancel alpha");
+      const state = await until(oracle, s => s.documents.B.completions === 2 && !s.documents.B.panelRequested, "Second picker remained open");
+      assert.equal(state.documents.B.result.document, "B");
+      assert.equal(state.documents.B.result.response, "cancel");
+      assert.equal(state.documents.B.result.url, undefined);
+      assert.equal(state.documents.B.result.contentsBase64, undefined);
+      assert.equal(state.documents.A.openRequests, 0);
+      console.log("Alpha single click " + receipt + ". Open remained disabled. Cancel " + cancelled + " returned without a file.");
     }
     console.log("B's old sheet reference was refused after dismissal and during a fresh presentation.");
 
