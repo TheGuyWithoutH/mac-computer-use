@@ -17,24 +17,21 @@ test("AppKit can decode addressed click, drag and scroll events without dispatch
 let window = WindowEntry(pid: 1234, windowID: 5678, ownerName: "Fixture", title: "Fixture",
   bounds: CGRect(x: 1450, y: -150, width: 420, height: 260))
 let point = CGPoint(x: 1500, y: -100)
-for (button, types) in [(CGMouseButton.left, [NSEvent.EventType.leftMouseDown, .leftMouseDragged, .leftMouseUp]),
-                       (.right, [.rightMouseDown, .rightMouseUp]), (.center, [.otherMouseDown, .otherMouseUp])] {
-  for type in types {
-    let event = windowPointerEvent(type, at: point, in: window, button: button, number: 77, clicks: 2)!
+let relativePoint = CGPoint(x: 50, y: 50)
+for type: NSEvent.EventType in [.leftMouseDown, .leftMouseDragged, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp] {
+    let event = windowPointerEvent(type, at: point, in: window, number: 77, clicks: 2)!
     let decoded = NSEvent(cgEvent: event)!
     precondition(decoded.windowNumber == Int(window.windowID), "AppKit window number")
     precondition(decoded.type == type && decoded.clickCount == 2 && decoded.eventNumber == 77)
-    precondition(event.location == point && event.getIntegerValueField(.mouseEventButtonNumber) == Int64(button.rawValue))
-    precondition(event.getIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent) == Int64(window.windowID))
-  }
+    precondition(decoded.locationInWindow == flippedScreenPoint(relativePoint), "relative envelope changed")
 }
 for (direction, x, y) in [("down", 0, -480), ("up", 0, 480), ("right", -480, 0), ("left", 480, 0)] {
   let event = windowScrollEvent(direction: direction, pages: 1, viewport: 480, at: point, in: window)!
   let decoded = NSEvent(cgEvent: event)!
   precondition(decoded.type == .scrollWheel && decoded.hasPreciseScrollingDeltas && decoded.windowNumber == Int(window.windowID))
-  precondition(event.location == point && decoded.scrollingDeltaX == CGFloat(x) && decoded.scrollingDeltaY == CGFloat(y))
+  precondition(decoded.locationInWindow == flippedScreenPoint(relativePoint) && decoded.scrollingDeltaX == CGFloat(x) && decoded.scrollingDeltaY == CGFloat(y))
 }
-precondition(windowPointerEvent(.leftMouseDown, at: .zero, in: window, button: .left, number: 1) == nil)
+precondition(windowPointerEvent(.leftMouseDown, at: .zero, in: window, number: 1) == nil)
 precondition(windowScrollEvent(direction: "unknown", pages: 1, viewport: 480, at: point, in: window) == nil)
 precondition(nextScrollValue(current: 0, range: 0...1, viewport: 150, document: 900, direction: .down, pages: 1) == 0.2)
 precondition(nextScrollValue(current: 100, range: 10...110, viewport: 200, document: 600, direction: .right, pages: 2) == 110)

@@ -2077,18 +2077,15 @@ func pointerWindowReady(_ window: WindowEntry, in app: NSRunningApplication) -> 
 }
 
 func windowPointerEvent(_ type: NSEvent.EventType, at point: CGPoint, in window: WindowEntry,
-                        button: CGMouseButton, number: Int, clicks: Int = 1, pressure: Float = 0) -> CGEvent? {
+                        number: Int, clicks: Int = 1, pressure: Float = 0) -> CGEvent? {
   guard window.bounds.contains(point) else { return nil }
-  let local = CGPoint(x: point.x - window.bounds.minX, y: window.bounds.maxY - point.y)
-  guard let event = NSEvent.mouseEvent(with: type, location: local, modifierFlags: [],
+  // The foreign window number identifies the receiver; its NSWindow is not
+  // available in this process. Encode a window-relative, top-left Quartz point
+  // through AppKit's primary-screen Y conversion and preserve the native event.
+  let relative = CGPoint(x: point.x - window.bounds.minX, y: point.y - window.bounds.minY)
+  return NSEvent.mouseEvent(with: type, location: flippedScreenPoint(relative), modifierFlags: [],
     timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: Int(window.windowID),
-    context: nil, eventNumber: number, clickCount: clicks, pressure: pressure)?.cgEvent else { return nil }
-  event.location = point
-  event.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(window.pid))
-  event.setIntegerValueField(.mouseEventButtonNumber, value: Int64(button.rawValue))
-  event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(window.windowID))
-  event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(window.windowID))
-  return event
+    context: nil, eventNumber: number, clickCount: clicks, pressure: pressure)?.cgEvent
 }
 
 func postClick(at point: CGPoint, in app: NSRunningApplication, window: WindowEntry,
@@ -2097,8 +2094,8 @@ func postClick(at point: CGPoint, in app: NSRunningApplication, window: WindowEn
   let types = mouseEventTypes(for: button)
   for ordinal in 1...clickCount {
     let number = nextPointerEventNumber()
-    guard let down = windowPointerEvent(types.down, at: point, in: window, button: button, number: number, clicks: ordinal, pressure: 1),
-      let up = windowPointerEvent(types.up, at: point, in: window, button: button, number: number, clicks: ordinal),
+    guard let down = windowPointerEvent(types.down, at: point, in: window, number: number, clicks: ordinal, pressure: 1),
+      let up = windowPointerEvent(types.up, at: point, in: window, number: number, clicks: ordinal),
       frontmostPID() == window.pid else { return false }
     down.postToPid(window.pid)
     up.postToPid(window.pid)
@@ -2216,8 +2213,8 @@ func dragResult(params: [String: JSONValue]) -> ResultPayload {
     OverlayCursorController.shared.animate(to: fromScreen, duration: 0.14)
     let number = nextPointerEventNumber()
     guard pointerWindowReady(window, in: targetApp),
-      let down = windowPointerEvent(.leftMouseDown, at: fromScreen, in: window, button: .left, number: number, pressure: 1),
-      let up = windowPointerEvent(.leftMouseUp, at: toScreen, in: window, button: .left, number: number) else { return false }
+      let down = windowPointerEvent(.leftMouseDown, at: fromScreen, in: window, number: number, pressure: 1),
+      let up = windowPointerEvent(.leftMouseUp, at: toScreen, in: window, number: number) else { return false }
     down.postToPid(window.pid)
     var lastPoint = fromScreen
     let steps = 12
@@ -2226,15 +2223,15 @@ func dragResult(params: [String: JSONValue]) -> ResultPayload {
       let point = CGPoint(x: fromScreen.x + (toScreen.x - fromScreen.x) * progress,
                           y: fromScreen.y + (toScreen.y - fromScreen.y) * progress)
       guard frontmostPID() == window.pid,
-        let movement = windowPointerEvent(.leftMouseDragged, at: point, in: window, button: .left, number: number, pressure: 1)
+        let movement = windowPointerEvent(.leftMouseDragged, at: point, in: window, number: number, pressure: 1)
       else {
         // Balance the original down in the original receiver if focus changes.
-        up.location = lastPoint
-        if !targetApp.isTerminated { up.postToPid(window.pid) }
+        if !targetApp.isTerminated,
+          let release = windowPointerEvent(.leftMouseUp, at: lastPoint, in: window, number: number) {
+          release.postToPid(window.pid)
+        }
         return false
       }
-      movement.setIntegerValueField(.mouseEventDeltaX, value: Int64((point.x - lastPoint.x).rounded()))
-      movement.setIntegerValueField(.mouseEventDeltaY, value: Int64((point.y - lastPoint.y).rounded()))
       movement.postToPid(window.pid)
       lastPoint = point
       OverlayCursorController.shared.move(to: point)
@@ -2614,7 +2611,7 @@ func windowScrollEvent(direction: String, pages: Int, viewport: CGFloat, at poin
   }
   // A bare CG scroll event has no AppKit window number. Retain the addressed
   // event's window while copying the pixel/line deltas from a native wheel event.
-  guard let event = windowPointerEvent(.mouseMoved, at: point, in: window, button: .left, number: nextPointerEventNumber(), clicks: 0),
+  guard let event = windowPointerEvent(.mouseMoved, at: point, in: window, number: nextPointerEventNumber(), clicks: 0),
     let wheel = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2,
                         wheel1: axes.0, wheel2: axes.1, wheel3: 0) else { return nil }
   event.type = .scrollWheel

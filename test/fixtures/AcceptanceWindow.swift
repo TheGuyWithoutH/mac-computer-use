@@ -34,9 +34,11 @@ final class ProbeView: NSView {
   var leftClicks = 0
   var rightClicks = 0
   var lastClickCount = 0
+  var lastClickInWindow = CGPoint.zero
   override func mouseDown(with event: NSEvent) {
     leftClicks += 1
     lastClickCount = event.clickCount
+    lastClickInWindow = event.locationInWindow
   }
   override func rightMouseDown(with event: NSEvent) { rightClicks += 1 }
   override func mouseDragged(with event: NSEvent) { drags += 1 }
@@ -114,6 +116,7 @@ final class TestApp: NSObject, NSApplicationDelegate {
     let witness: [String: Any] = [
       "pointerTravel": maxPointerTravel, "leftClicks": probe.leftClicks,
       "rightClicks": probe.rightClicks, "lastClickCount": probe.lastClickCount,
+      "receivedClickX": probe.lastClickInWindow.x, "receivedClickY": probe.lastClickInWindow.y,
       "overlay": overlay?[kCGWindowBounds as String] as? [String: Any] ?? [:],
       "windowX": frame.minX, "windowY": quartzY, "width": frame.width, "height": frame.height,
       "front": NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "",

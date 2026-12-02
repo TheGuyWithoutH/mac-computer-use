@@ -111,7 +111,9 @@ async function testDisplay(screen, helperPID) {
   const pos = await target();
   const clickAt = { x: pos.probeX, y: pos.probeY };
   await act("click", { ...clickAt, click_count: 2 });
-  await until(target, s => s.leftClicks === 2 && s.lastClickCount === 2 && s.front === witness, "Double click missed the target");
+  const clicked = await until(target, s => s.leftClicks === 2 && s.lastClickCount === 2 && s.front === witness, "Double click missed the target");
+  assert.ok(Math.abs(clicked.receivedClickX - pos.probeX) <= 1 &&
+    Math.abs(clicked.receivedClickY - (pos.height - pos.probeY)) <= 1, "Window-local click position differs from the target: " + JSON.stringify(clicked));
   await act("click", { ...clickAt, mouse_button: "right" });
   await until(target, s => s.rightClicks === 1 && s.front === witness, "Right click missed the target");
   await act("click", { x: pos.fieldX, y: pos.fieldY });
