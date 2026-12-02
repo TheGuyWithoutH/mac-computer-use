@@ -31,7 +31,7 @@ def png(token):
 
 
 def response(text_nonce, pixel_nonce):
-    return {"content": [
+    return {"structuredContent": {"snapshot": {"elements": [{"label": "BenchAX-" + text_nonce}]}}, "content": [
         {"type": "text", "text": "AXButton BenchAX-" + text_nonce},
         {"type": "image", "mimeType": "image/png", "data": base64.b64encode(png(pixel_nonce)).decode()},
     ]}
@@ -53,6 +53,8 @@ def fake_server(state, condition):
             token = ack["token"]
             result = response(token, f"{int(token, 16) ^ 1:06X}" if condition == "stale" else token)
             if ack["workload"] == "large-table":
+                result["structuredContent"]["snapshot"]["elements"].append({"id": "BenchTable-" + token,
+                    "children": [{"value": f"BenchRow-{token}-{i:05d}"} for i in ack["visible"]]})
                 result["content"][0]["text"] += "\nAXTable BenchTable-" + token
                 result["content"][0]["text"] += "".join(f"\nAXCell BenchRow-{token}-{i:05d}" for i in ack["visible"])
         else:
@@ -84,8 +86,7 @@ class Tests(unittest.TestCase):
                 label = "BenchAX-" + token
                 cells = [{"value": f"BenchRow-{token}-{i:05d}"} for i in scope["visible"]]
                 if profile == "peekaboo":
-                    self.assertTrue(b.observation_request(profile, "large-table")[1]["include_elements"])
-                    self.assertNotIn("include_elements", b.observation_request(profile, "ordinary")[1])
+                    self.assertEqual(b.PROFILE[profile][1], {"app_target": "MacUseBenchProbe", "fresh": True, "include_elements": True})
                     payload["content"][0]["text"] = "Elements found: 5"
                     payload["_meta"] = {"ui_elements": [{"label": label}, {"identifier": table}, *cells]}
                 elif profile == "mac-use":
@@ -93,18 +94,46 @@ class Tests(unittest.TestCase):
                     payload["structuredContent"] = {"snapshot": {"elements": [
                         {"title": label}, {"id": table, "children": cells}]}}
                 else:
-                    payload["content"][0]["text"] += "\n<app_state>\n" + table_text(scope["visible"]) + "\n</app_state>"
+                    payload["content"][0]["text"] = "<app_state>\n0 button " + label + "\n[1] table " + table + "\n" + "\n".join(
+                        f"  [{i+2}] cell {cell['value']}" for i, cell in enumerate(cells)) + "\n</app_state>"
                 actual = b.verify_result(payload, scope, VERIFIER, profile)
                 self.assertEqual(actual["coverage"], "visible-covered")
                 self.assertEqual(actual["returnedRows"], 3)
+                self.assertEqual(actual["axElementCount"], 5)
                 payload["content"][0]["text"] += "\nBenchAX-A0A0A0"
                 with self.assertRaisesRegex(ValueError, "accessibility marker"):
                     b.verify_result(payload, scope, VERIFIER, profile)
 
+    def test_ordinary_requires_the_exported_description_and_reports_its_size(self):
+        token = "CE3721"
+        for profile in ("peekaboo","mac-use"):
+            payload = response(token, token)
+            if profile == "peekaboo":
+                payload["_meta"] = {"ui_elements": [{"label": "BenchAX-" + token}, {"role": "window"}]}
+            else:
+                payload["structuredContent"]["snapshot"]["elements"].append({"role": "AXWindow"})
+            self.assertEqual(b.verify_result(payload, ack(), VERIFIER, profile)["axElementCount"], 2)
+            payload.pop("_meta" if profile == "peekaboo" else "structuredContent")
+            with self.assertRaisesRegex(ValueError, "element table"):
+                b.verify_result(payload, ack(), VERIFIER, profile)
+        payload = response(token, token)
+        payload["content"][0]["text"] = "<app_state>\n[0] window\n  [1] button BenchAX-" + token + "\n</app_state>"
+        self.assertEqual(b.verify_result(payload, ack(), VERIFIER, "mac-cua")["axElementCount"], 2)
+
+    def test_ordinary_latency_groups_separate_exported_element_counts(self):
+        first = {"product": "test", "workload": "ordinary", "mode": "warm", "status": "valid",
+                 "width": 480, "height": 322, "callMs": 30, "axElementCount": 3, "heartbeat": {"longestStallMs": 0}}
+        groups = b.summary([first, {**first, "axElementCount": 5, "callMs": 60}])["test"]["ordinary"]["warm"]["coverage"]["ordinary"]
+        self.assertEqual([(g["axElementCount"], g["callMs"]["median"]) for g in groups], [(3, 30), (5, 60)])
+
+    def test_recognizes_mac_cua_collapse_in_its_own_tree(self):
+        data = b.table_evidence({}, table_text([0]) + "\n  ... (55 more items hidden)", ack(workload="large-table"), profile="mac-cua")
+        self.assertEqual(data["coverage"], "explicitly-truncated")
+
     def test_truncation_diagnostic_cannot_supply_a_missing_element(self):
         payload = response("CE3721", "CE3721")
         payload["_meta"] = {"observation": {"warnings": ["AX tree truncated. BenchTable-CE3721. BenchRow-CE3721-00002"]},
-                            "ui_elements": [{"value": "BenchRow-CE3721-00000"}]}
+                            "ui_elements": [{"label": "BenchAX-CE3721"}, {"value": "BenchRow-CE3721-00000"}]}
         with self.assertRaisesRegex(ValueError, "table sentinel"):
             b.verify_result(payload, ack(workload="large-table"), VERIFIER, "peekaboo")
         payload["_meta"]["ui_elements"].append({"identifier": "BenchTable-CE3721"})
@@ -131,7 +160,9 @@ class Tests(unittest.TestCase):
 
     def test_missing_png_fails(self):
         with self.assertRaisesRegex(ValueError, "inline window PNG"):
-            b.verify_result({"content": [{"type": "text", "text": "BenchAX-CE3721"}]}, ack(), VERIFIER)
+            payload = response("CE3721", "CE3721")
+            payload["content"].pop()
+            b.verify_result(payload, ack(), VERIFIER)
 
     def test_complete_viewport_and_truncated_are_different_coverage(self):
         scope = ack(workload="large-table")

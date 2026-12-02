@@ -24,16 +24,8 @@ MAX_FRAME = 64 * 1024 * 1024
 PROFILE = {
     "mac-use": ("get_app_state", {"app": BUNDLE}),
     "mac-cua": ("get_app_state", {"app": BUNDLE}),
-    "peekaboo": ("see", {"app_target": "MacUseBenchProbe", "fresh": True}),
+    "peekaboo": ("see", {"app_target": "MacUseBenchProbe", "fresh": True, "include_elements": True}),
 }
-
-def observation_request(profile, workload):
-    tool, arguments = PROFILE[profile]
-    if profile == "peekaboo" and workload == "large-table":
-        # The full, unshortened cell values are part of this task.
-        return tool, {**arguments, "include_elements": True}
-    return tool, arguments
-
 
 def milliseconds(start):
     return (time.perf_counter_ns() - start) / 1e6
@@ -95,20 +87,31 @@ TRUNCATION = re.compile(r"(?:accessibility|ax|element|child|tree|traversal)[^\n]
 ROW = re.compile(r"BenchRow-([A-F0-9]{6})-(-?\d+)")
 
 
-def element_text(result, profile):
+def exported_tree(result, profile, text):
     if profile == "mac-use":
         snapshot = result.get("structuredContent", {}).get("snapshot", {})
         elements = snapshot.get("elements", [])
     elif profile == "peekaboo":
         elements = result.get("_meta", {}).get("ui_elements", [])
     else:
-        return ""  # mac-cua returns its tree in ordinary MCP text content.
-    if not isinstance(elements, list):
-        raise ValueError("Invalid MCP element table")
+        # The pinned mac-cua serializer writes one indexed line per presented
+        # node in <app_state>. Strip instructions before counting its AX nodes.
+        match = re.search(r"<app_state>(.*?)</app_state>", text, re.S)
+        if not match:
+            raise ValueError("Missing mac-cua app_state tree")
+        tree = re.sub(r"<app_specific_instructions>.*?</app_specific_instructions>", "", match[1], flags=re.S)
+        nodes = re.findall(r"^[ \t]*(?:\[\d+\]|\d+)[ \t]+", tree, re.M)
+        if not nodes:
+            raise ValueError("Missing mac-cua indexed Accessibility elements")
+        return tree, len(nodes)
+    if not isinstance(elements, list) or not elements:
+        raise ValueError("Missing or invalid exported Accessibility element table")
     values = []
     stack = list(elements)
+    count = 0
     while stack:
         element = stack.pop()
+        count += 1
         if not isinstance(element, dict):
             raise ValueError("Invalid MCP element record")
         for key in ("title", "description", "label", "value", "id", "identifier"):
@@ -119,15 +122,15 @@ def element_text(result, profile):
         if not isinstance(children, list):
             raise ValueError("Invalid MCP element children")
         stack.extend(children)
-    return "\n".join(values)
+    return "\n".join(values), count
 
 
-def table_evidence(result, text, ack):
+def table_evidence(result, text, ack, diagnostic_text="", profile=None):
     model, token, visible = ack["rows"], ack["token"], set(ack["visible"])
     structured = result.get("structuredContent", {})
     warnings = structured.get("warnings", []) + result.get("_meta", {}).get("observation", {}).get("warnings", [])
     # The selected, known fixture has no row names containing a truncation message.
-    summary = text + "\n" + "\n".join(w for w in warnings if isinstance(w, str))
+    summary = "\n".join([text, diagnostic_text, *(w for w in warnings if isinstance(w, str))])
     if set(re.findall(r"BenchTable-([A-F0-9]{6})\b", text)) != {token}:
         raise ValueError("Missing or stale AX table sentinel")
     hits = ROW.findall(text)
@@ -136,6 +139,10 @@ def table_evidence(result, text, ack):
         raise ValueError("No current table rows, mixed generations, or an out-of-range table row")
     match = TRUNCATION.search(summary)
     truncation = match.group(0)[:150] if match else None
+    if profile == "mac-cua" and not truncation:
+        # These are the pinned serializer's own collapse markers.
+        match = re.search(r"^[ \t]*(?:\.\.\. \(\d+ more items hidden\)|<summary>\(collapsed content is hidden\)</summary>)[ \t]*$", text, re.M)
+        truncation = match.group(0).strip() if match else None
     snapshot = structured.get("snapshot", {})
     if isinstance(snapshot, dict) and snapshot.get("truncated") is True:
         truncation = "structuredContent.snapshot.truncated=true"
@@ -165,8 +172,10 @@ def verify_result(result, ack, verifier, profile="mac-use"):
     content = result.get("content", [])
     text = "\n".join(block.get("text", "") for block in content if block.get("type") == "text")
     # The unique AX name never occurs on screen, in the app name or in request arguments.
-    tree = text + "\n" + element_text(result, profile)
-    if set(re.findall(r"BenchAX-([A-F0-9]{6})\b", tree)) != {token}:
+    tree, count = exported_tree(result, profile, text)
+    observed = text + "\n" + tree
+    marker = r"BenchAX-([A-F0-9]{6})\b"
+    if set(re.findall(marker, tree)) != {token} or set(re.findall(marker, observed)) != {token}:
         # Permission prompts and tool failures can arrive as ordinary text.
         hint = " ".join(text.split())[:240]
         raise ValueError("Missing current accessibility marker" + (": " + hint if hint else ""))
@@ -177,9 +186,11 @@ def verify_result(result, ack, verifier, profile="mac-use"):
     check = subprocess.run([str(verifier), "--verify-png", token], input=png, capture_output=True, timeout=10)
     if check.returncode:
         raise ValueError(check.stderr.decode(errors="replace")[:300].strip())
-    data = {"pngBytes": len(png), "textBytes": len(text.encode()), **json.loads(check.stdout)}
+    data = {"axElementCount": count, "pngBytes": len(png), "textBytes": len(text.encode()), **json.loads(check.stdout)}
     if ack["workload"] == "large-table":
-        data.update(table_evidence(result, tree, ack))
+        if any(nonce != token for nonce, _ in ROW.findall(observed)) or set(re.findall(r"BenchTable-([A-F0-9]{6})\b", observed)) != {token}:
+            raise ValueError("Missing or stale AX table sentinel or row")
+        data.update(table_evidence(result, tree, ack, diagnostic_text=text, profile=profile))
     return data
 
 
@@ -271,7 +282,7 @@ async def close_group(process):
 async def session_block(product, config, suite, block, workload, paths, seen, write, stopped=lambda: False):
     state, verifier, out = paths
     name = product.get("id", product["profile"])
-    tool, arguments = observation_request(product["profile"], workload)
+    tool, arguments = PROFILE[product["profile"]]
     plan = ["fresh"] + ["warm"] * suite.warm
     base = {"product": name, "block": block, "workload": workload}
     process = None
@@ -375,11 +386,11 @@ def summary(rows):
         matched = {}
         for row in valid:
             shape = (row.get("coverage", "ordinary"), row["width"], row["height"], row.get("modelRows"),
-                     row.get("returnedRows"), row.get("returnedRowSetSha256"), tuple(row.get("visibleRows", [])))
+                     row.get("returnedRows"), row.get("returnedRowSetSha256"), tuple(row.get("visibleRows", [])), row.get("axElementCount"))
             matched.setdefault(shape, []).append(row)
         for shape, group in sorted(matched.items()):
-            kind, width, height, model, returned, digest, visible = shape
-            metrics = {"count": len(group), "width": width, "height": height}
+            kind, width, height, model, returned, digest, visible, ax_count = shape
+            metrics = {"count": len(group), "width": width, "height": height, "axElementCount": ax_count}
             if model is not None:
                 metrics.update(modelRows=model, returnedRows=returned, returnedRowSetSha256=digest,
                                visibleRows=list(visible), missingVisibleRows=group[0]["missingVisibleRows"])
