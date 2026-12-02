@@ -54,44 +54,43 @@ function renderResultText(result: ComputerUseToolResult): string {
   return `${result.toolName} completed.`;
 }
 
+const focusPolicy = {
+  background_only: z.boolean().optional().describe(
+    "Require background-only execution. An action that needs foreground access returns requires_foreground. " +
+    "The server can enforce this setting for all requests.",
+  ),
+};
+
 function registerTools(server: McpServer, backend: ComputerUseBackend): void {
   if (backend instanceof NativeHelperBackend) {
     server.tool(
       "check_permissions",
       "Check Accessibility and Screen Recording for the native helpers without prompting or capturing the screen.",
-      {},
+      focusPolicy,
       { readOnlyHint: true, openWorldHint: false },
-      async () => toolResponse(await backend.checkPermissions()),
+      async (params) => toolResponse(await backend.checkPermissions(params)),
     );
   }
 
-  server.tool("list_apps", "List apps on this computer.", {}, async () => {
-    const result = await backend.listApps({});
-    return {
-      content: asContent(result),
-      structuredContent: asStructuredContent(result),
-      ...(result.ok ? {} : { isError: true }),
-    };
-  });
+  server.tool(
+    "list_apps",
+    "List apps on this computer.",
+    focusPolicy,
+    async (params) => toolResponse(await backend.listApps(params)),
+  );
 
   server.tool(
     "get_app_state",
     "Get the current app state and accessibility tree.",
-    { app: z.string() },
-    async ({ app }) => {
-      const result = await backend.getAppState({ app });
-      return {
-        content: asContent(result),
-        structuredContent: asStructuredContent(result),
-        ...(result.ok ? {} : { isError: true }),
-      };
-    },
+    { app: z.string(), ...focusPolicy },
+    async (params) => toolResponse(await backend.getAppState(params)),
   );
 
   server.tool(
     "click",
     "Click an element by id or coordinates.",
     {
+      ...focusPolicy,
       app: z.string(),
       click_count: z.number().int().min(1).optional(),
       element_index: z.string().optional(),
@@ -106,6 +105,7 @@ function registerTools(server: McpServer, backend: ComputerUseBackend): void {
     "drag",
     "Drag from one coordinate to another.",
     {
+      ...focusPolicy,
       app: z.string(),
       from_x: z.number(),
       from_y: z.number(),
@@ -119,6 +119,7 @@ function registerTools(server: McpServer, backend: ComputerUseBackend): void {
     "type_text",
     "Type literal text into an app.",
     {
+      ...focusPolicy,
       app: z.string(),
       text: z.string(),
     },
@@ -129,6 +130,7 @@ function registerTools(server: McpServer, backend: ComputerUseBackend): void {
     "press_key",
     "Press a key or key combination in an app.",
     {
+      ...focusPolicy,
       app: z.string(),
       key: z.string(),
     },
@@ -139,6 +141,7 @@ function registerTools(server: McpServer, backend: ComputerUseBackend): void {
     "set_value",
     "Set the value of a settable UI element.",
     {
+      ...focusPolicy,
       app: z.string(),
       element_index: z.string(),
       value: z.string(),
@@ -150,6 +153,7 @@ function registerTools(server: McpServer, backend: ComputerUseBackend): void {
     "scroll",
     "Scroll a UI element.",
     {
+      ...focusPolicy,
       app: z.string(),
       direction: z.string(),
       element_index: z.string(),
@@ -162,6 +166,7 @@ function registerTools(server: McpServer, backend: ComputerUseBackend): void {
     "perform_secondary_action",
     "Invoke a secondary accessibility action on an element.",
     {
+      ...focusPolicy,
       action: z.string(),
       app: z.string(),
       element_index: z.string(),
@@ -178,19 +183,23 @@ function toolResponse(result: ComputerUseToolResult) {
   };
 }
 
-export async function startServer(): Promise<void> {
+export function createServer(backend: ComputerUseBackend): McpServer {
   const server = new McpServer({
     name: "computer-use-clone",
     version: createRequire(import.meta.url)("../package.json").version,
   });
 
+  registerTools(server, backend);
+  return server;
+}
+
+export async function startServer(): Promise<void> {
   const backend =
     process.env.COMPUTER_USE_BACKEND === "cli"
       ? new CliComputerUseBackend()
       : new NativeHelperBackend();
 
-  registerTools(server, backend);
-
+  const server = createServer(backend);
   const transport = new StdioServerTransport();
   await server.connect(transport);
 }

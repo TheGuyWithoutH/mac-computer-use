@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.0 (2 December 2026)
+
+- Keep working in your foreground app with `MAC_USE_FOCUS_POLICY=background-only`. The native helper can inspect another app and set a writable field. Actions that need focus return `requires_foreground` before sending input. [Background mode](./BACKGROUND.md#background-only-mode)
+
 ## 0.2.0 (2 December 2026)
 
 ### Desktop control

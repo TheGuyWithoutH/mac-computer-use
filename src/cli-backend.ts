@@ -9,7 +9,9 @@ import {
   type ComputerUseAppRef,
   type ComputerUseErrorResult,
   type ComputerUseSuccessResult,
+  type ComputerUseToolName,
 } from "./contract.js";
+import { backgroundOnlyByDefault } from "./backend.js";
 import type {
   ClickParams,
   ComputerUseBackend,
@@ -32,8 +34,15 @@ interface RunningAppRecord {
   visible: boolean;
 }
 
+function cliBackgroundOnlyError(toolName: ComputerUseToolName): ComputerUseErrorResult {
+  return createErrorResult(toolName, "requires_foreground", "Background-only requests require the native backend.");
+}
+
 export class CliComputerUseBackend implements ComputerUseBackend {
+  private readonly backgroundOnly = backgroundOnlyByDefault();
+
   async listApps(_params: ListAppsParams): Promise<ComputerUseSuccessResult | ComputerUseErrorResult> {
+    if (this.backgroundOnly || _params.background_only) return cliBackgroundOnlyError("list_apps");
     try {
       const apps = await listRunningApps();
       const normalizedApps = apps
@@ -68,6 +77,7 @@ export class CliComputerUseBackend implements ComputerUseBackend {
   }
 
   async getAppState(params: GetAppStateParams): Promise<ComputerUseSuccessResult | ComputerUseErrorResult> {
+    if (this.backgroundOnly || params.background_only) return cliBackgroundOnlyError("get_app_state");
     const app = await resolveRunningApp(params.app);
     if (!app) {
       return createErrorResult("get_app_state", "app_not_found", `appNotFound("${params.app}")`);
@@ -119,6 +129,7 @@ export class CliComputerUseBackend implements ComputerUseBackend {
   }
 
   async click(_params: ClickParams) {
+    if (this.backgroundOnly || _params.background_only) return cliBackgroundOnlyError("click");
     const app = await resolveRunningApp(_params.app);
     if (!app) {
       return createErrorResult("click", "app_not_found", `appNotFound("${_params.app}")`);
@@ -179,10 +190,12 @@ export class CliComputerUseBackend implements ComputerUseBackend {
   }
 
   async drag(_params: DragParams) {
+    if (this.backgroundOnly || _params.background_only) return cliBackgroundOnlyError("drag");
     return createErrorResult("drag", "unsupported_action", "CLI backend does not implement drag yet.");
   }
 
   async typeText(_params: TypeTextParams) {
+    if (this.backgroundOnly || _params.background_only) return cliBackgroundOnlyError("type_text");
     const app = await resolveRunningApp(_params.app);
     if (!app) {
       return createErrorResult("type_text", "app_not_found", `appNotFound("${_params.app}")`);
@@ -207,6 +220,7 @@ export class CliComputerUseBackend implements ComputerUseBackend {
   }
 
   async pressKey(_params: PressKeyParams) {
+    if (this.backgroundOnly || _params.background_only) return cliBackgroundOnlyError("press_key");
     const app = await resolveRunningApp(_params.app);
     if (!app) {
       return createErrorResult("press_key", "app_not_found", `appNotFound("${_params.app}")`);
@@ -236,14 +250,17 @@ export class CliComputerUseBackend implements ComputerUseBackend {
   }
 
   async setValue(_params: SetValueParams) {
+    if (this.backgroundOnly || _params.background_only) return cliBackgroundOnlyError("set_value");
     return createErrorResult("set_value", "unsupported_action", "CLI backend does not implement set_value yet.");
   }
 
   async scroll(_params: ScrollParams) {
+    if (this.backgroundOnly || _params.background_only) return cliBackgroundOnlyError("scroll");
     return createErrorResult("scroll", "unsupported_action", "CLI backend does not implement scroll yet.");
   }
 
   async performSecondaryAction(_params: PerformSecondaryActionParams) {
+    if (this.backgroundOnly || _params.background_only) return cliBackgroundOnlyError("perform_secondary_action");
     return createErrorResult(
       "perform_secondary_action",
       "unsupported_action",

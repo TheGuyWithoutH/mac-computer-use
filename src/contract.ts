@@ -57,6 +57,7 @@ export interface ComputerUseError {
     | "invalid_element"
     | "accessibility_error"
     | "permission_denied"
+    | "requires_foreground"
     | "unsupported_action"
     | "internal_error";
   message: string;

@@ -9,8 +9,13 @@ import { setTimeout as wait } from "node:timers/promises";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { NativeHelperBackend } from "../dist/native-helper-backend.js";
+import { testBackgroundDesktop } from "./test-background-desktop.mjs";
 
 const run = promisify(execFile);
+const hosted = process.env.GITHUB_ACTIONS === "true" && process.env.RUNNER_ENVIRONMENT === "github-hosted";
+if (!hosted && process.env.MAC_USE_DISPOSABLE_DESKTOP !== "1") {
+  throw new Error("Desktop acceptance types into the active app. Use the hosted macOS runner or set MAC_USE_DISPOSABLE_DESKTOP=1 in a disposable desktop session.");
+}
 const root = fileURLToPath(new URL("../", import.meta.url));
 const tmp = await mkdtemp(path.join(os.tmpdir(), "mac-use-desktop-"));
 const backend = new NativeHelperBackend();
@@ -32,20 +37,21 @@ async function status(id) {
   catch (error) { if (error.code === "ENOENT") return {}; throw error; }
 }
 
-async function launch(id, extra) {
+async function launch(id, extra, binary = "fixture") {
   const contents = path.join(tmp, id + ".app", "Contents");
   const dir = path.join(contents, "MacOS");
   await mkdir(dir, { recursive: true });
-  await copyFile(path.join(tmp, "fixture"), path.join(dir, "fixture"));
+  await copyFile(path.join(tmp, binary), path.join(dir, "fixture"));
   await chmod(path.join(dir, "fixture"), 0o755);
   await writeFile(path.join(contents, "Info.plist"), `<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict><key>CFBundleExecutable</key><string>fixture</string>
 <key>CFBundleIdentifier</key><string>${id}</string><key>CFBundleName</key><string>${id}</string>
 <key>CFBundlePackageType</key><string>APPL</string></dict></plist>`);
   await run("codesign", ["--force", "--sign", "-", path.dirname(contents)]);
-  const child = spawn(path.join(dir, "fixture"), [path.join(tmp, id + ".json"), ...extra], { stdio: "ignore" });
+  const child = spawn(path.join(dir, "fixture"), [path.join(tmp, id + ".json"), ...extra], { stdio: ["pipe", "ignore", "inherit"] });
   processes.push(child);
   await until(() => status(id), data => data.front === id, "Fixture did not become frontmost");
+  return child;
 }
 
 async function action(method, params) {
@@ -158,6 +164,7 @@ try {
   for (let screen = 0; screen < Number(count); screen++) {
     await testDisplay(screen, pid.trim());
   }
+  await testBackgroundDesktop({ root, tmp, baseId, launch, until, status, run });
 } finally {
   backend.close();
   for (const child of processes) child.kill();

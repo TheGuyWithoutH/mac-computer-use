@@ -46,6 +46,7 @@ Usage:
 
 Environment:
   COMPUTER_USE_BACKEND=cli      Use the fallback CLI backend
+  MAC_USE_FOCUS_POLICY=background-only  Require background-only execution for all requests
   MAC_USE_CACHE_DIR=<path>      Override the Swift helper build cache
 `);
 }

@@ -1300,11 +1300,15 @@ struct WindowCapture {
   let warning: String?
 }
 
-func captureStageThumbnail(_ entry: WindowEntry, displays: [CGRect],
+func captureStageThumbnail(_ entry: WindowEntry, displays: [CGRect], backgroundOnly: Bool = false,
                           readFullSize: () -> ArtifactsPayload?, materialize: () -> WindowEntry?,
                           capture: (WindowEntry) -> ArtifactsPayload?) -> WindowCapture {
   if let image = readFullSize() {
     return WindowCapture(entry: entry, image: image, warning: nil)
+  }
+  guard !backgroundOnly else {
+    return WindowCapture(entry: entry, image: nil,
+      warning: "A full-size screenshot was unavailable in the background. The window was left on its current stage.")
   }
   let refreshed = materialize() ?? entry
   if stageManagerDisplay(for: refreshed.bounds, displays: displays) != nil ||
@@ -1317,12 +1321,12 @@ func captureStageThumbnail(_ entry: WindowEntry, displays: [CGRect],
     warning: image == nil ? "The window bounds changed, but a full-size screenshot could not be verified. Refresh the window state before using screenshot coordinates." : nil)
 }
 
-func readWindowCapture(app: NSRunningApplication?, entry: WindowEntry) -> WindowCapture {
+func readWindowCapture(app: NSRunningApplication?, entry: WindowEntry, backgroundOnly: Bool) -> WindowCapture {
   let displays = quartzDisplayFrames()
   guard let display = stageManagerDisplay(for: entry.bounds, displays: displays) else {
-    return WindowCapture(entry: entry, image: captureWindowScreenshot(entry), warning: nil)
+    return WindowCapture(entry: entry, image: captureWindowScreenshot(entry, backgroundOnly: backgroundOnly), warning: nil)
   }
-  return captureStageThumbnail(entry, displays: displays, readFullSize: {
+  return captureStageThumbnail(entry, displays: displays, backgroundOnly: backgroundOnly, readFullSize: {
     guard let app, app.processIdentifier == entry.pid else { return nil }
     let window = axRootElement(for: app)
     if let title = entry.title, !title.isEmpty, let axTitle = axString(window, kAXTitleAttribute as String),
@@ -1335,7 +1339,7 @@ func readWindowCapture(app: NSRunningApplication?, entry: WindowEntry) -> Window
       abs(bounds.width - entry.bounds.width) <= 1 && abs(bounds.height - entry.bounds.height) <= 1
     guard isSmallForegroundWindow ||
       (bounds.width > entry.bounds.width + 1 && bounds.height > entry.bounds.height + 1) else { return nil }
-    return captureWindowScreenshot(entry, verifying: CGSize(width: bounds.width, height: bounds.height))
+    return captureWindowScreenshot(entry, verifying: CGSize(width: bounds.width, height: bounds.height), backgroundOnly: backgroundOnly)
   }, materialize: {
     guard app?.processIdentifier == entry.pid else { return nil }
     return addStageManagerThumbnailToCurrentStack(entry: entry, display: display, displays: displays)
@@ -1909,51 +1913,53 @@ func revealInteractionPoint(_ point: CGPoint) {
   RunLoop.current.run(until: Date().addingTimeInterval(Double(revealSettleDelayMicros) / 1_000_000))
 }
 
-func getAppStateResult(appRef: String) -> ResultPayload {
-  let resolvedApp = resolveApp(appRef)
-  let resolvedEntry = resolvedApp.flatMap { windowInfo(for: $0.processIdentifier) } ?? resolveWindowEntry(appRef)
-  return getAppStateResult(appRef: appRef, resolvedApp: resolvedApp, resolvedEntry: resolvedEntry)
+func getAppStateResult(appRef: String, backgroundOnly: Bool = false) -> ResultPayload {
+  let app = resolveApp(appRef)
+  var entry = app.flatMap { windowInfo(for: $0.processIdentifier) }
+  if entry == nil && (app == nil || !backgroundOnly) { entry = resolveWindowEntry(appRef) }
+  return getAppStateResult(appRef: appRef, resolvedApp: app, resolvedEntry: entry, backgroundOnly: backgroundOnly)
 }
 
 func getAppStateResult(
   appRef: String,
   resolvedApp: NSRunningApplication?,
-  resolvedEntry: WindowEntry?
+  resolvedEntry: WindowEntry?,
+  backgroundOnly: Bool = false
 ) -> ResultPayload {
-  guard let entry = resolvedEntry else {
+  guard let pid = resolvedEntry?.pid ?? (backgroundOnly ? resolvedApp?.processIdentifier : nil) else {
     return makeErrorResult(toolName: "get_app_state", code: "app_not_found", message: "appNotFound(\"\(appRef)\")")
   }
 
-  let app = resolvedApp ?? runningApp(for: entry.pid)
-  let capture = readWindowCapture(app: app, entry: entry)
-  revealObservationPoint(appRef: appRef, entry: capture.entry)
-  let title = entry.title
+  let app = resolvedApp ?? runningApp(for: pid)
+  let capture = resolvedEntry.map { readWindowCapture(app: app, entry: $0, backgroundOnly: backgroundOnly) }
+  if !backgroundOnly, let capture { revealObservationPoint(appRef: appRef, entry: capture.entry) }
+  let title = resolvedEntry?.title
   let bundleId = app?.bundleIdentifier ?? appRef
-  let appName = app?.localizedName ?? entry.ownerName
-  let screenshot = capture.image
+  let appName = app?.localizedName ?? resolvedEntry?.ownerName ?? appRef
+  let screenshot = capture?.image
   let axSnapshot = app.map(buildAXSnapshot)
   let bodyText = axSnapshot?.treeText ?? ""
   let treeText = bodyText.isEmpty
-    ? "App=\(bundleId) (pid \(entry.pid))\nWindow: \"\(title ?? "<unknown>")\", App: \(appName)."
-    : "App=\(bundleId) (pid \(entry.pid))\nWindow: \"\(title ?? "<unknown>")\", App: \(appName).\n\(bodyText)"
+    ? "App=\(bundleId) (pid \(pid))\nWindow: \"\(title ?? "<unknown>")\", App: \(appName)."
+    : "App=\(bundleId) (pid \(pid))\nWindow: \"\(title ?? "<unknown>")\", App: \(appName).\n\(bodyText)"
   let rawText = "Computer Use state (CUA App Version: 750)\n<app_state>\n\(treeText)\n\n</app_state>"
 
   let result = ResultPayload(
     ok: true,
     toolName: "get_app_state",
-    app: AppPayload(name: appName, bundleId: app?.bundleIdentifier, pid: Int(entry.pid)),
+    app: AppPayload(name: appName, bundleId: app?.bundleIdentifier, pid: Int(pid)),
     snapshot: SnapshotPayload(windowTitle: title, treeText: treeText, elements: axSnapshot?.elements ?? []),
     artifacts: screenshot,
     data: nil,
     warnings: [
       axSnapshot == nil ? "Accessibility tree extraction is unavailable for this app instance." : nil,
       axSnapshot?.warnings.first,
-      capture.warning ?? (screenshot == nil ? "Window capture was unavailable. Check Screen Recording with check_permissions and make sure the target window is visible." : nil)
+      capture?.warning ?? (screenshot == nil ? "Window capture was unavailable. Check Screen Recording with check_permissions and make sure the target window is visible." : nil)
     ].compactMap { $0 },
     meta: MetaPayload(observedShape: "state+image", rawText: rawText),
     error: nil
   )
-  OverlayCursorController.shared.extendVisibility()
+  if !backgroundOnly { OverlayCursorController.shared.extendVisibility() }
   return result
 }
 
@@ -1988,12 +1994,13 @@ func captureHelperOutput(arguments: [String]) -> String? {
   return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
 }
 
-func captureWindowScreenshot(_ entry: WindowEntry, verifying size: CGSize? = nil) -> ArtifactsPayload? {
+func captureWindowScreenshot(_ entry: WindowEntry, verifying size: CGSize? = nil, backgroundOnly: Bool = false) -> ArtifactsPayload? {
   var arguments = [
     "--pid", String(entry.pid),
     "--window-id", String(entry.windowID),
     "--title", entry.title ?? "",
   ]
+  if backgroundOnly { arguments.append("--background-only") }
   if let size {
     arguments += ["--verify-size", String(Double(size.width)), String(Double(size.height))]
   }
@@ -2012,14 +2019,20 @@ func mouseButton(from rawValue: String?) -> CGMouseButton {
   }
 }
 
+func accessibilityOwner(_ system: AXUIElement, _ attribute: CFString) -> (pid: pid_t?, status: AXError) {
+  var value: CFTypeRef?
+  let status = AXUIElementCopyAttributeValue(system, attribute, &value)
+  guard status == .success else { return (nil, status) }
+  guard let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return (nil, .noValue) }
+  var pid: pid_t = 0
+  let lookup = AXUIElementGetPid(unsafeBitCast(value, to: AXUIElement.self), &pid)
+  return (lookup == .success && pid > 0 ? pid : nil, lookup)
+}
+
 // NSRunningApplication.isActive is cached until AppKit delivers changes. Query
 // the system accessibility server for the process currently receiving input.
 func frontmostPID() -> pid_t? {
-  guard let focused = axElementValue(AXUIElementCreateSystemWide(), kAXFocusedApplicationAttribute as String) else {
-    return nil
-  }
-  var pid: pid_t = 0
-  return AXUIElementGetPid(focused, &pid) == .success && pid > 0 ? pid : nil
+  accessibilityOwner(AXUIElementCreateSystemWide(), kAXFocusedApplicationAttribute as CFString).pid
 }
 
 func activateForInput(_ app: NSRunningApplication) -> Bool {
@@ -2420,7 +2433,100 @@ func pressKeyResult(params: [String: JSONValue]) -> ResultPayload {
   return getAppStateResult(appRef: appRef)
 }
 
-func setValueResult(params: [String: JSONValue]) -> ResultPayload {
+func backgroundOnlyRefusal(_ tool: String, _ reason: String) -> ResultPayload {
+  makeErrorResult(toolName: tool, code: "requires_foreground", message: reason)
+}
+
+struct ForegroundObservation {
+  let workspace: pid_t?
+  let focusedApp: pid_t?
+  let focusedElement: pid_t?
+  let windowOwner: pid_t?
+
+  func verifiesBackground(target: pid_t, targetActive: Bool) -> Bool {
+    guard target > 0, !targetActive, let workspace, workspace > 0, workspace != target else { return false }
+    let independent = [focusedApp, focusedElement, windowOwner].compactMap { $0 }
+    return !independent.isEmpty && independent.allSatisfy { $0 == workspace }
+  }
+}
+
+func visibleFrontWindowOwner(_ windows: [[String: Any]]) -> pid_t? {
+  // WindowServer returns on-screen windows in front-to-back order. Ignore menus,
+  // transparent surfaces and other levels, which do not identify the key app.
+  let front = windows.first {
+    ($0[kCGWindowLayer as String] as? Int) == Int(CGWindowLevelForKey(.normalWindow)) &&
+      (($0[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 0) > 0
+  }
+  return front?[kCGWindowOwnerPID as String] as? pid_t
+}
+
+func backgroundTargetRefusal(_ target: NSRunningApplication) -> ResultPayload? {
+  // A helper serving only quiet calls has never created the AppKit overlay.
+  // Initialize that connection without a window or the ability to activate.
+  if NSApp == nil {
+    let app = NSApplication.shared
+    guard app.activationPolicy() == .prohibited || app.setActivationPolicy(.prohibited) else {
+      return backgroundOnlyRefusal("set_value", "Could not start a nonactivating focus observer. No value was written.")
+    }
+  }
+  // AppKit updates running-application properties on the main run loop. The
+  // input reader waits for this entire handler, so no other request can nest here.
+  RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.015))
+  let system = AXUIElementCreateSystemWide()
+  let app = accessibilityOwner(system, kAXFocusedApplicationAttribute as CFString)
+  let element = accessibilityOwner(system, kAXFocusedUIElementAttribute as CFString)
+  let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+  let observed = ForegroundObservation(workspace: NSWorkspace.shared.frontmostApplication?.processIdentifier,
+    focusedApp: app.pid, focusedElement: element.pid, windowOwner: visibleFrontWindowOwner(windows))
+  let active = target.isActive
+  let terminated = target.isTerminated
+  guard !terminated && observed.verifiesBackground(target: target.processIdentifier, targetActive: active) else {
+    func pid(_ value: pid_t?) -> String { value.map(String.init) ?? "unknown" }
+    return backgroundOnlyRefusal("set_value",
+      "Background focus could not be verified. No value was written. " +
+      "target=\(target.processIdentifier) active=\(active) terminated=\(terminated) workspace=\(pid(observed.workspace)) " +
+      "AXApp=\(pid(app.pid))(\(app.status.rawValue)) AXElement=\(pid(element.pid))(\(element.status.rawValue)) " +
+      "frontWindow=\(pid(observed.windowOwner))")
+  }
+  return nil
+}
+
+func setBackgroundValue(appRef: String, elementIndex: String, value: String) -> ResultPayload {
+  let ref = appRef.lowercased()
+  let running = NSWorkspace.shared.runningApplications.filter { !$0.isTerminated }
+  let bundles = running.filter { $0.bundleIdentifier?.lowercased() == ref }
+  let matches = bundles.isEmpty ? running.filter { $0.localizedName?.lowercased() == ref } : bundles
+  guard !matches.isEmpty else {
+    return makeErrorResult(toolName: "set_value", code: "app_not_found", message: "The target app is not running.")
+  }
+  guard matches.count == 1, let app = matches.first else {
+    return backgroundOnlyRefusal("set_value", "The app reference matched \(matches.count) running processes. No value was written.")
+  }
+  if let refusal = backgroundTargetRefusal(app) { return refusal }
+  guard let element = axElementByIndex(for: app, index: elementIndex) else {
+    return makeErrorResult(toolName: "set_value", code: "invalid_element", message: "The element is missing or ambiguous. Refresh the app state.")
+  }
+  var owner: pid_t = 0
+  guard AXUIElementGetPid(element, &owner) == .success, owner == app.processIdentifier,
+    axBool(element, kAXEnabledAttribute as String) != false, axIsSettable(element, kAXValueAttribute as String) else {
+    return backgroundOnlyRefusal("set_value", "The addressed element could not be verified as writable in the target app. No value was written.")
+  }
+  // AX traversal can take time. Check the process receiving input immediately before the one allowed write.
+  if let refusal = backgroundTargetRefusal(app) { return refusal }
+  let status = AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, value as CFString)
+  if status == .attributeUnsupported || status == .notImplemented || status == .actionUnsupported {
+    return backgroundOnlyRefusal("set_value", "The app rejected the direct Accessibility write as unsupported.")
+  }
+  guard status == .success else {
+    return makeErrorResult(toolName: "set_value", code: "accessibility_error",
+      message: "The direct Accessibility write returned error \(status.rawValue). Inspect the field before retrying.")
+  }
+  var result = getAppStateResult(appRef: appRef, resolvedApp: app, resolvedEntry: windowInfo(for: owner), backgroundOnly: true)
+  result.toolName = "set_value"
+  return result
+}
+
+func setValueResult(params: [String: JSONValue], backgroundOnly: Bool = false) -> ResultPayload {
   guard case .string(let appRef)? = params["app"] else {
     return makeErrorResult(toolName: "set_value", code: "internal_error", message: "Missing app parameter")
   }
@@ -2429,6 +2535,10 @@ func setValueResult(params: [String: JSONValue]) -> ResultPayload {
   }
   guard case .string(let value)? = params["value"] else {
     return makeErrorResult(toolName: "set_value", code: "internal_error", message: "Missing value parameter")
+  }
+
+  if backgroundOnly {
+    return setBackgroundValue(appRef: appRef, elementIndex: elementIndex, value: value)
   }
 
   guard let app = resolveApp(appRef) else {
@@ -2754,11 +2864,36 @@ func focusBeforeRequest(_ request: Request) -> (previous: NSRunningApplication, 
   return (previous, target)
 }
 
+// Route strict requests before focus bookkeeping, which may reactivate the previous app.
+func backgroundOnlyResult(_ request: Request) -> ResultPayload? {
+  guard let flag = request.params["background_only"] else { return nil }
+  guard case .bool(let enabled) = flag else {
+    return makeErrorResult(toolName: request.method, code: "unsupported_action", message: "background_only must be a Boolean.")
+  }
+  guard enabled else { return nil }
+  switch request.method {
+  case "check_permissions": return checkPermissionsResult()
+  case "list_apps": return listAppsResult()
+  case "get_app_state":
+    guard case .string(let ref)? = request.params["app"] else {
+      return makeErrorResult(toolName: request.method, code: "internal_error", message: "Missing app parameter")
+    }
+    return getAppStateResult(appRef: ref, backgroundOnly: true)
+  case "set_value": return setValueResult(params: request.params, backgroundOnly: true)
+  default:
+    return backgroundOnlyRefusal(request.method, "\(request.method) requires foreground access. No input was sent.")
+  }
+}
+
 func handleRequestLine(_ line: String) {
   if line.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return }
 
   do {
     let request = try decoder.decode(Request.self, from: Data(line.utf8))
+    if let result = backgroundOnlyResult(request) {
+      writeResponse(Response(id: request.id, ok: true, result: result, error: nil))
+      return
+    }
     let focus = focusBeforeRequest(request)
     let result: ResultPayload
 

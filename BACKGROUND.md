@@ -15,6 +15,18 @@ The native helper can read and act on many Accessibility (AX) elements while you
 
 If an AX action or a foreground fallback activates the target, the helper tries to restore the prior app. It checks again after the refreshed snapshot and leaves other foreground apps alone. The target app can also open a window or change focus in response to an AX action. Treat window movement, menu tracking, and keyboard shortcuts as app-specific.
 
+## Background-only mode
+
+Set `MAC_USE_FOCUS_POLICY=background-only` in the MCP server environment, then reconnect. Calls can also opt in individually with `background_only: true`. The server setting applies to every call, including the snapshot returned after an edit.
+
+- List apps, check permissions, or call `get_app_state` without showing the helper cursor or bringing a window onto the current stage. An unavailable screenshot can leave you with just the Accessibility tree.
+- Use `set_value` on a writable Accessibility field in another app to replace its entire value. Mac Use attempts one direct write. A third-party app controls how it responds to that write.
+- Clicks, keyboard input, drags, scrolling, named actions and writes to the foreground app return `requires_foreground` before input. The AppleScript backend declines background-only requests.
+
+### Working in a second window
+
+In the hosted AppKit trial, the fixture created a second document behind the first and restored its frame exactly after moving it. Typing stayed in the foreground editor. An app-only request still selected the original document, so Mac Use declined the second field reference. Bringing the second document forward redirected typing into it. [Desktop test results](https://github.com/TheGuyWithoutH/mac-computer-use/actions/runs/46976584070)
+
 ## Choosing and verifying a target
 
 Use the `id` or `index` returned in the latest snapshot. The helper resolves it against the current AX tree for each action. Digit-only references select a traversal index. Refresh after a window, sheet, or menu changes because indices and generated IDs can move.

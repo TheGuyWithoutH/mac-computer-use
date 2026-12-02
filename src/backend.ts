@@ -1,12 +1,23 @@
 import type { ComputerUseToolResult } from "./contract.js";
 
-export interface ListAppsParams {}
+export interface FocusPolicyParams {
+  background_only?: boolean;
+}
 
-export interface GetAppStateParams {
+export function backgroundOnlyByDefault(): boolean {
+  const policy = process.env.MAC_USE_FOCUS_POLICY;
+  if (!policy) return false;
+  if (policy === "background-only") return true;
+  throw new Error("MAC_USE_FOCUS_POLICY must be background-only or unset.");
+}
+
+export type ListAppsParams = FocusPolicyParams;
+
+export interface GetAppStateParams extends FocusPolicyParams {
   app: string;
 }
 
-export interface ClickParams {
+export interface ClickParams extends FocusPolicyParams {
   app: string;
   click_count?: number;
   element_index?: string;
@@ -15,7 +26,7 @@ export interface ClickParams {
   y?: number;
 }
 
-export interface DragParams {
+export interface DragParams extends FocusPolicyParams {
   app: string;
   from_x: number;
   from_y: number;
@@ -23,30 +34,30 @@ export interface DragParams {
   to_y: number;
 }
 
-export interface TypeTextParams {
+export interface TypeTextParams extends FocusPolicyParams {
   app: string;
   text: string;
 }
 
-export interface PressKeyParams {
+export interface PressKeyParams extends FocusPolicyParams {
   app: string;
   key: string;
 }
 
-export interface SetValueParams {
+export interface SetValueParams extends FocusPolicyParams {
   app: string;
   element_index: string;
   value: string;
 }
 
-export interface ScrollParams {
+export interface ScrollParams extends FocusPolicyParams {
   app: string;
   direction: string;
   element_index: string;
   pages?: number;
 }
 
-export interface PerformSecondaryActionParams {
+export interface PerformSecondaryActionParams extends FocusPolicyParams {
   action: string;
   app: string;
   element_index: string;
