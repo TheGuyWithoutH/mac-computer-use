@@ -20,4 +20,4 @@ Use the `id` or `index` returned in the latest snapshot. The helper resolves it 
 
 Some apps expose controls they cannot reliably operate in the background. A contributor reported Cocoa controls accepting `AXPress` and `AXShowMenu`, and Chromium ignoring some actions when its window was inactive. Check the returned state for the intended change before retrying. A timeout leaves delivery uncertain, so the helper stops an indexed click without replaying a pointer event. [Field report in issue 2](https://github.com/TheGuyWithoutH/mac-computer-use/issues/2#issuecomment-4293862201)
 
-The optional CLI backend has a smaller tool set and uses AppleScript for supported input. The table describes the default native backend.
+The optional CLI backend (`COMPUTER_USE_BACKEND=cli`) uses AppleScript. Its coordinate click uses System Events and can move the system pointer. Use the default native backend for pointer isolation.
