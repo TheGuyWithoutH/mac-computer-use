@@ -2366,18 +2366,112 @@ func captureHelperOutput(arguments: [String]) -> String? {
   return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
 }
 
-func captureWindowScreenshot(_ entry: WindowEntry, verifying size: CGSize? = nil, backgroundOnly: Bool = false) -> ArtifactsPayload? {
-  var arguments = [
-    "--pid", String(entry.pid),
-    "--window-id", String(entry.windowID),
-    "--title", entry.title ?? "",
-  ]
-  if backgroundOnly { arguments.append("--background-only") }
-  if let size {
-    arguments += ["--verify-size", String(Double(size.width)), String(Double(size.height))]
+// One bounded request at a time. The child inherits only its end of the socket,
+// so EOF also tears it down when the parent exits without running cleanup code.
+final class CaptureWorker {
+  let executable: URL
+  let timeout: TimeInterval
+  private let lock = NSLock()
+  private var process: Process?
+  private var socket: FileHandle?
+
+  init(executable: URL, timeout: TimeInterval = 3) {
+    self.executable = executable
+    self.timeout = timeout
   }
-  guard let base64 = captureHelperOutput(arguments: arguments), !base64.isEmpty else { return nil }
-  return ArtifactsPayload(screenshotMimeType: "image/png", screenshotBase64: base64)
+  private func discard() {
+    if let child = process, child.isRunning { kill(child.processIdentifier, SIGKILL) }
+    try? socket?.close()
+    process = nil
+    socket = nil
+  }
+  deinit { discard() }
+
+  private func connection() -> Int32? {
+    if let child = process, child.isRunning, let socket { return socket.fileDescriptor }
+    discard()
+    var fds = [Int32](repeating: -1, count: 2)
+    guard socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0 else { return nil }
+    let owner = FileHandle(fileDescriptor: fds[0], closeOnDealloc: true)
+    let worker = FileHandle(fileDescriptor: fds[1], closeOnDealloc: true)
+    defer { try? worker.close() }
+    var on: Int32 = 1
+    guard fds.allSatisfy({ fcntl($0, F_SETFD, FD_CLOEXEC) != -1 }),
+      setsockopt(fds[0], SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size)) == 0 else { return nil }
+    let child = Process()
+    child.executableURL = executable
+    child.arguments = ["--session"]
+    child.standardInput = worker
+    child.standardOutput = worker
+    child.standardError = FileHandle.nullDevice
+    do { try child.run() } catch { return nil }
+    process = child
+    socket = owner
+    return owner.fileDescriptor
+  }
+
+  private func readExactly(_ count: Int, fd: Int32, deadline: TimeInterval) -> Data? {
+    var result = Data()
+    var buffer = [UInt8](repeating: 0, count: min(count, 64 * 1024))
+    while result.count < count {
+      let remaining = deadline - ProcessInfo.processInfo.systemUptime
+      guard remaining > 0 else { return nil }
+      var interest = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+      let ready = poll(&interest, 1, Int32(ceil(1000 * remaining)))
+      if ready < 0 && errno == EINTR { continue }
+      guard ready > 0 else { return nil }
+      let n = recv(fd, &buffer, min(buffer.count, count - result.count), MSG_DONTWAIT)
+      if n < 0 && (errno == EINTR || errno == EAGAIN) { continue }
+      guard n > 0 else { return nil }
+      result.append(contentsOf: buffer.prefix(n))
+    }
+    return result
+  }
+
+  func capture(_ entry: WindowEntry, verifying size: CGSize?, backgroundOnly: Bool) -> Data? {
+    let expected = size ?? entry.bounds.size
+    guard entry.pid > 0, entry.windowID > 0, expected.width.isFinite, expected.height.isFinite,
+      expected.width > 0, expected.height > 0, expected.width <= 32768, expected.height <= 32768,
+      expected.width * expected.height <= 64 * 1024 * 1024 else { return nil }
+    guard lock.try() else { return nil }
+    defer { lock.unlock() }
+    let id = UUID().uuidString
+    let rect = entry.bounds
+    var ticket: [String: Any] = ["id": id, "pid": entry.pid, "windowID": entry.windowID,
+      "bounds": [rect.origin.x, rect.origin.y, rect.width, rect.height], "backgroundOnly": backgroundOnly]
+    if let size { ticket["verifiedSize"] = [size.width, size.height] }
+    guard var request = try? JSONSerialization.data(withJSONObject: ticket), request.count < 1023 else { return nil }
+    request.append(10)
+    let deadline = ProcessInfo.processInfo.systemUptime + timeout
+    guard let fd = connection() else { return nil }
+    var valid = false
+    defer { if !valid { discard() } }
+    let sent = request.withUnsafeBytes { send(fd, $0.baseAddress, $0.count, MSG_DONTWAIT) }
+    // UUID + PID + window ID form the prefix. The final field is the 10-digit PNG byte count and LF.
+    let prefix = id + String(format: " %010u %010u ", UInt32(entry.pid), entry.windowID)
+    let lengthStart = prefix.utf8.count
+    let lengthEnd = lengthStart + 10
+    guard sent == request.count, let header = readExactly(lengthEnd + 1, fd: fd, deadline: deadline),
+      header.starts(with: prefix.utf8), header.last == 10,
+      let count = Int(String(decoding: header[lengthStart..<lengthEnd], as: UTF8.self)), (45...128 * 1024 * 1024).contains(count),
+      let png = readExactly(count, fd: fd, deadline: deadline),
+      png.starts(with: [137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82]),
+      png.suffix(12).elementsEqual([0,0,0,0,73,69,78,68,174,66,96,130]) else { return nil }
+    let width = png[16..<20].reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+    let height = png[20..<24].reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+    guard width > 0, height > 0, abs(CGFloat(width) - expected.width) <= 1,
+      abs(CGFloat(height) - expected.height) <= 1 else { return nil }
+    valid = true
+    return png
+  }
+}
+
+let windowCaptureWorker = CaptureWorker(executable: URL(fileURLWithPath: CommandLine.arguments[0])
+  .deletingLastPathComponent().appendingPathComponent("WindowCaptureHelper"))
+
+func captureWindowScreenshot(_ entry: WindowEntry, verifying size: CGSize? = nil, backgroundOnly: Bool = false) -> ArtifactsPayload? {
+  guard let png = windowCaptureWorker.capture(entry, verifying: size, backgroundOnly: backgroundOnly) else { return nil }
+  return ArtifactsPayload(screenshotMimeType: "image/png", screenshotBase64: png.base64EncodedString())
 }
 
 func mouseButton(from rawValue: String?) -> CGMouseButton {

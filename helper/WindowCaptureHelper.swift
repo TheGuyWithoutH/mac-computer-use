@@ -121,6 +121,11 @@ func fullSizeImage(_ sample: CMSampleBuffer, expected: CGSize) -> CGImage? {
   return image
 }
 
+func sensibleSize(_ size: CGSize) -> Bool {
+  size.width.isFinite && size.height.isFinite && size.width > 0 && size.height > 0 &&
+    size.width <= 32768 && size.height <= 32768 && size.width * size.height <= 64 * 1024 * 1024
+}
+
 func captureWindow(_ window: SCWindow, verifying expectedSize: CGSize?, timeoutSeconds: TimeInterval = 2) -> CGImage? {
   let semaphore = DispatchSemaphore(value: 0)
   let filter = SCContentFilter(desktopIndependentWindow: window)
@@ -131,6 +136,7 @@ func captureWindow(_ window: SCWindow, verifying expectedSize: CGSize?, timeoutS
   config.ignoreGlobalClipSingleWindow = true
   if let expectedSize, !matchesSize(filter.contentRect.size, expectedSize) { return nil }
   let size = expectedSize ?? window.frame.size
+  guard sensibleSize(size) else { return nil }
   config.scalesToFit = expectedSize == nil
   config.width = max(Int(size.width.rounded(.up)), 1)
   config.height = max(Int(size.height.rounded(.up)), 1)
@@ -161,39 +167,96 @@ func fail(_ message: String) -> Never {
   exit(1)
 }
 
+struct CaptureTicket: Decodable {
+  let id: UUID
+  let pid: Int32
+  let windowID: UInt32
+  let bounds: [Double]
+  let verifiedSize: [Double]?
+  let backgroundOnly: Bool
+
+  func matchesCurrentWindow() -> Bool {
+    guard pid > 0, windowID > 0, bounds.count == 4, bounds.allSatisfy(\.isFinite),
+      let rows = CGWindowListCopyWindowInfo(.optionIncludingWindow, windowID) as? [[String: Any]],
+      let row = rows.first, row[kCGWindowOwnerPID as String] as? Int32 == pid,
+      row[kCGWindowNumber as String] as? UInt32 == windowID,
+      let info = row[kCGWindowBounds as String] as? NSDictionary, let rect = CGRect(dictionaryRepresentation: info),
+      sensibleSize(rect.size) else { return false }
+    return zip(bounds, [rect.origin.x, rect.origin.y, rect.width, rect.height]).allSatisfy { abs($0 - $1) <= 1 }
+  }
+
+  func capture() -> Data? {
+    guard !backgroundOnly || CGPreflightScreenCaptureAccess(), matchesCurrentWindow() else { return nil }
+    var fullSize: CGSize?
+    if let verifiedSize {
+      guard verifiedSize.count == 2 else { return nil }
+      fullSize = CGSize(width: verifiedSize[0], height: verifiedSize[1])
+    }
+    let request = CaptureRequest(pid: pid, windowID: windowID, title: nil, verifiedSize: fullSize, backgroundOnly: backgroundOnly)
+    let expected = fullSize ?? CGSize(width: bounds[2], height: bounds[3])
+    guard sensibleSize(expected), let data = try? capturePNG(request, expectedOutput: expected),
+      matchesCurrentWindow(), data.count <= 128 * 1024 * 1024 else { return nil }
+    return data
+  }
+}
+
+enum CaptureFailure: String, Error {
+  case window = "screen capture window lookup failed"
+  case image = "screen capture image capture failed"
+}
+
+func capturePNG(_ request: CaptureRequest, expectedOutput: CGSize? = nil) throws -> Data {
+  // Each request obtains a new window list, content filter, raster, and PNG.
+  let ready = DispatchSemaphore(value: 0)
+  var list: SCShareableContent?
+  SCShareableContent.getExcludingDesktopWindows(true, onScreenWindowsOnly: false) { fresh, _ in
+    list = fresh
+    ready.signal()
+  }
+  guard ready.wait(timeout: .now() + 2) == .success, let list,
+    let window = chooseWindow(in: list, request: request) else { throw CaptureFailure.window }
+  guard let image = captureWindow(window, verifying: request.verifiedSize),
+    expectedOutput.map({ matchesSize(CGSize(width: image.width, height: image.height), $0) }) ?? true,
+    let data = pngData(from: image) else { throw CaptureFailure.image }
+  return data
+}
+
+func initializeCaptureApp(prohibitActivation: Bool) {
+  let app = NSApplication.shared
+  if prohibitActivation && app.activationPolicy() != .prohibited && !app.setActivationPolicy(.prohibited) {
+    fail("Unable to prohibit capture helper activation")
+  }
+}
+
+if Array(CommandLine.arguments.dropFirst()) == ["--session"] {
+  initializeCaptureApp(prohibitActivation: true)
+  var line = [CChar](repeating: 0, count: 1024)
+  while fgets(&line, Int32(line.count), stdin) != nil {
+    let length = strlen(line)
+    guard length > 0, line[length - 1] == 10,
+      let ticket = try? JSONDecoder().decode(CaptureTicket.self, from: Data(bytes: line, count: length)) else { exit(1) }
+    let ok = autoreleasepool { () -> Bool in
+      guard let png = ticket.capture() else { return false }
+      let header = ticket.id.uuidString + String(format: " %010u %010u %010u\n", UInt32(ticket.pid), ticket.windowID, UInt32(png.count))
+      do {
+        try FileHandle.standardOutput.write(contentsOf: Data(header.utf8))
+        try FileHandle.standardOutput.write(contentsOf: png)
+        return true
+      } catch { return false }
+    }
+    if !ok { exit(1) }
+  }
+  exit(0)
+}
+
 guard let request = parseArguments() else {
   fail("usage: WindowCaptureHelper --pid <pid> [--window-id <id>] [--title <title>] [--verify-size <width> <height>] [--background-only]")
 }
-
 if request.backgroundOnly {
-  // Capture must not open a Screen Recording permission prompt or activate the capture process.
   guard CGPreflightScreenCaptureAccess() else { fail("Screen Recording permission is missing") }
-  let app = NSApplication.shared
-  guard app.activationPolicy() == .prohibited || app.setActivationPolicy(.prohibited) else {
-    fail("Unable to prohibit capture helper activation")
-  }
-} else {
-  _ = NSApplication.shared
 }
-
-let contentSemaphore = DispatchSemaphore(value: 0)
-var shareableContent: SCShareableContent?
-SCShareableContent.getExcludingDesktopWindows(true, onScreenWindowsOnly: false) { content, _ in
-  shareableContent = content
-  contentSemaphore.signal()
-}
-
-guard contentSemaphore.wait(timeout: .now() + 2) == .success,
-  let shareableContent,
-  let window = chooseWindow(in: shareableContent, request: request)
-else {
-  fail("screen capture window lookup failed")
-}
-
-guard let capturedImage = captureWindow(window, verifying: request.verifiedSize),
-  let data = pngData(from: capturedImage)
-else {
-  fail("screen capture image capture failed")
-}
-
-FileHandle.standardOutput.write(Data(data.base64EncodedString().utf8))
+initializeCaptureApp(prohibitActivation: request.backgroundOnly)
+do {
+  let data = try capturePNG(request)
+  FileHandle.standardOutput.write(Data(data.base64EncodedString().utf8))
+} catch let failure as CaptureFailure { fail(failure.rawValue) }
