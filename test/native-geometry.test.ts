@@ -9,6 +9,28 @@ test("native pointer and overlay share window coordinates across display layouts
   const helper = await readFile(new URL("../helper/ComputerUseNativeHelper.swift", import.meta.url), "utf8");
   const fixture = String.raw`
 let primary = CGRect(x: 0, y: 0, width: 1440, height: 900)
+let from = CGPoint(x: 10, y: 30), destination = CGPoint(x: 210, y: 130)
+let motion = ObservationCursorMotion(from: from, to: destination)
+precondition(motion.frame(at: 0).point == from)
+precondition(motion.frame(at: motion.travelDuration / 2).point == CGPoint(x: 110, y: 80))
+let wiggle = motion.frame(at: motion.travelDuration + ObservationCursorMotion.wiggleDuration / 8)
+precondition(wiggle.point == destination && abs(wiggle.rotation - 0.14) < 0.0001)
+let lastFrame = motion.frame(at: 10)
+precondition(lastFrame.finished && lastFrame.point == destination && lastFrame.rotation == 0)
+let animator = ObservationCursorAnimator()
+var supersededFrames = 0, currentFrames = 0
+animator.start(motion) { _, _ in supersededFrames += 1 }
+let replacement = ObservationCursorMotion(from: destination, to: destination)
+animator.start(replacement) { point, _ in
+  precondition(point == destination)
+  currentFrames += 1
+}
+precondition(currentFrames == 0 && supersededFrames == 0)
+precondition(waitForAsyncResult(timeout: 2) { currentFrames > 0 })
+animator.cancel()
+let countWhenCancelled = currentFrames
+RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.06))
+precondition(supersededFrames == 0 && currentFrames == countWhenCancelled)
 // Each row contains the secondary display's Quartz bounds, a target point in
 // Quartz, and its independently expected AppKit position. Units are points.
 let layouts: [(String, CGRect, CGPoint, CGPoint)] = [
@@ -33,6 +55,13 @@ for (label, screen, quartz, appKit) in layouts {
   }
 }
 let big = WindowEntry(pid: 1, windowID: 2, ownerName: "App", title: "Background", bounds: primary)
+func sample(_ x: Double, _ focused: Bool, editable: Bool = false) -> ElementPayload {
+  ElementPayload(index: "0", id: nil, role: editable ? "AXTextField" : "AXButton", title: nil, description: nil, value: nil, help: nil,
+    enabled: true, focused: focused, settable: editable, actions: nil, bounds: BoundsPayload(x: x, y: 80, width: 40, height: 20))
+}
+precondition(observationPoint(in: big, elements: []) == windowCenter(big))
+precondition(observationPoint(in: big, elements: [sample(50, false, editable: true), sample(110, true)]) == CGPoint(x: 130, y: 90))
+precondition(observationPoint(in: big, elements: [sample(-200, true), sample(50, false, editable: true)]) == CGPoint(x: 70, y: 90))
 let smallBounds = BoundsPayload(x: 1600, y: -45, width: 400, height: 300)
 let small = WindowEntry(pid: 1, windowID: 1, ownerName: "App", title: "Focused",
   bounds: CGRect(x: smallBounds.x, y: smallBounds.y, width: smallBounds.width, height: smallBounds.height))

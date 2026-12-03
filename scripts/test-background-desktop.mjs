@@ -4,7 +4,7 @@ import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
-export async function testBackgroundDesktop({ root, tmp, baseId, launch, until, status, run }) {
+export async function testBackgroundDesktop({ root, tmp, baseId, launch, until, status, run, closeOtherBackend }) {
   const binary = "background-desktop";
   const probe = path.join(tmp, binary);
   await run("swiftc", [path.join(root, "test/fixtures/BackgroundDesktop.swift"), "-o", probe]);
@@ -21,8 +21,24 @@ export async function testBackgroundDesktop({ root, tmp, baseId, launch, until, 
   async function snapshot(name, args) {
     const response = await call(name, args);
     assert.ok(!response.isError && response.structuredContent.ok, name + ": " + JSON.stringify(response.structuredContent.error));
-    assert.ok(response.content.some(item => item.type === "image" && item.mimeType === "image/png" &&
-      Buffer.from(item.data, "base64").subarray(1, 4).toString() === "PNG"), name + " missing window PNG");
+    const hasPNG = result => result.content.some(item => item.type === "image" && item.mimeType === "image/png" &&
+      Buffer.from(item.data, "base64").subarray(1, 4).toString() === "PNG");
+    if (!hasPNG(response)) {
+      const evidence = result => ({
+        windowId: result.structuredContent.snapshot?.windowId ?? null,
+        warnings: result.structuredContent.warnings, error: result.structuredContent.error, png: hasPNG(result),
+      });
+      const original = evidence(response);
+      // A fresh read distinguishes a transient capture failure without repeating a write.
+      const readAgain = async () => evidence(await call("get_app_state", { app: args.app }));
+      const nextRead = name === "set_value" ? await readAgain() : undefined;
+      let afterOtherBackendClosed;
+      if (nextRead && !nextRead.png) {
+        closeOtherBackend();
+        afterOtherBackendClosed = await readAgain();
+      }
+      assert.fail(name + " missing window PNG: " + JSON.stringify({ original, nextRead, afterOtherBackendClosed }));
+    }
     return response.structuredContent.snapshot;
   }
   async function refused(name, args) {

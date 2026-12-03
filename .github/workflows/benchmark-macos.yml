@@ -1,0 +1,129 @@
+name: macOS snapshot benchmarks
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, edited]
+    paths:
+      - ".github/workflows/benchmark-macos.yml"
+      - "benchmarks/macos/**"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Sample count per product and workload
+        required: true
+        type: choice
+        default: preflight
+        options: [preflight, full]
+
+permissions: {}
+
+jobs:
+  compare:
+    runs-on: macos-15
+    permissions:
+      contents: read
+    timeout-minutes: 150
+    env:
+      BENCH_MODE: ${{ github.event_name == 'pull_request' && (contains(github.event.pull_request.body, '[benchmark-preflight]') && 'preflight' || 'full') || inputs.mode }}
+      CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+    steps:
+      - name: Open evidence directory
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/mac-use-evidence"
+          {
+            sw_vers
+            uname -m
+            printf 'candidate=%s\nmode=%s\nimage=%s\nrun=%s\n' \
+              "$CANDIDATE_SHA" "$BENCH_MODE" "${ImageVersion:-unknown}" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          } > "$RUNNER_TEMP/mac-use-evidence/runner.txt"
+
+      - name: Check out candidate and release tags
+        id: checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        timeout-minutes: 5
+        with:
+          ref: ${{ env.CANDIDATE_SHA }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Record published releases for the baseline
+        id: releases
+        shell: bash
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            | jq '[.[][] | select(.draft == false and .prerelease == false and .published_at != null) | {tag_name,draft,prerelease,published_at}]' \
+            > "$RUNNER_TEMP/mac-use-releases.json"
+          mv "$RUNNER_TEMP/mac-use-releases.json" "$RUNNER_TEMP/mac-use-evidence/published-releases.json"
+
+      - name: Set up Node for Mac Use
+        id: node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        timeout-minutes: 5
+        continue-on-error: true
+        with:
+          node-version: "22.16.0"
+
+      - name: Set up uv for mac-cua
+        id: uv
+        uses: astral-sh/setup-uv@61cb8a9741eeb8a550a1b8544337180c0fc8476b # v7.2.0
+        timeout-minutes: 5
+        continue-on-error: true
+        with:
+          version: "0.9.10"
+          checksum: ${{ runner.arch == 'ARM64' && 'af171d5a4eb1c502819de32740aa811ff71851b1f5ec2d8bd0dda302ed9554c2' || '0e395aad905332bb106f8bb05575ed001de34e9627a4c455a2f6b9475957719e' }}
+          enable-cache: "false"
+          github-token: ""
+
+      - name: Build and verify benchmark fixture
+        id: fixture
+        shell: bash
+        working-directory: benchmarks/macos
+        timeout-minutes: 6
+        run: |
+          set -o pipefail
+          { ./build-fixture.sh "$PWD/build" && python3 -m unittest -v test_benchmark.py test_hosted.py; } \
+            2>&1 | tee "$RUNNER_TEMP/mac-use-evidence/fixture-build.log"
+
+      - name: Prepare each product and compare on this desktop
+        id: measurement
+        shell: bash
+        working-directory: benchmarks/macos
+        timeout-minutes: ${{ env.BENCH_MODE == 'full' && 125 || 48 }}
+        env:
+          NODE_SETUP: ${{ steps.node.outcome }}
+          UV_SETUP: ${{ steps.uv.outcome }}
+        run: |
+          python3 hosted.py --mode "$BENCH_MODE" --workspace "$GITHUB_WORKSPACE" \
+            --fixture "$PWD/build/MacUseBenchProbe.app" --work "$RUNNER_TEMP/mac-use-products" \
+            --report "$RUNNER_TEMP/mac-use-evidence"
+
+      - name: Record job step outcomes
+        if: always()
+        shell: bash
+        env:
+          CHECKOUT: ${{ steps.checkout.outcome }}
+          RELEASES: ${{ steps.releases.outcome }}
+          NODE: ${{ steps.node.outcome }}
+          UV: ${{ steps.uv.outcome }}
+          FIXTURE: ${{ steps.fixture.outcome }}
+          MEASUREMENT: ${{ steps.measurement.outcome }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/mac-use-evidence"
+          printf 'checkout=%s\nreleases=%s\nnode=%s\nuv=%s\nfixture=%s\nmeasurement=%s\n' \
+            "$CHECKOUT" "$RELEASES" "$NODE" "$UV" "$FIXTURE" "$MEASUREMENT" > "$RUNNER_TEMP/mac-use-evidence/steps.txt"
+
+      - name: Upload raw samples, summaries and logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        timeout-minutes: 5
+        with:
+          name: macos-15-snapshot-${{ env.BENCH_MODE }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/mac-use-evidence/
+          if-no-files-found: error
+          retention-days: 30

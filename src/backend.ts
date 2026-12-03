@@ -22,7 +22,9 @@ export interface WindowTargetParams extends ListWindowsParams {
   sheet_ref?: string;
 }
 
-export type GetAppStateParams = WindowTargetParams;
+export interface GetAppStateParams extends WindowTargetParams {
+  max_elements?: number;
+}
 
 export interface ClickParams extends WindowTargetParams {
   click_count?: number;

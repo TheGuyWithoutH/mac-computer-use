@@ -101,7 +101,11 @@ function registerTools(server: McpServer, backend: ComputerUseBackend): void {
   server.tool(
     "get_app_state",
     "Get the current app state and accessibility tree.",
-    appTarget,
+    {
+      ...appTarget,
+      max_elements: z.number().int().min(1).max(400).optional()
+        .describe("Maximum number of Accessibility elements to present. Defaults to 400."),
+    },
     async (params) => toolResponse(await backend.getAppState(params)),
   );
 
